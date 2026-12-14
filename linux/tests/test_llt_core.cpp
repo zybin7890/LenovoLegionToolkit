@@ -77,6 +77,26 @@ int main() {
   const auto th2 = backend.read_thermals();
   LLT_CHECK(th2.fan1_curve.size() == 3 && th2.fan1_curve[1].rpm_or_pct == 3000);
 
+  // A single-zone keyboard or partial RGB interface cannot apply four colors.
+  const auto led = env.sysfs / "class/leds/rgb:kbd_backlight";
+  std::filesystem::remove(led / "zone3_rgb");
+  llt_test::write_text(led / "multi_intensity", "12 23 34\n");
+  LLT_CHECK(!backend.read_keyboard().supports_rgb_zones);
+  zones[0].r = 42;
+  LLT_CHECK(!backend.set_kbd_rgb_zones(zones));
+  LLT_CHECK(backend.read_keyboard().zones[0].r == 255);
+  LLT_CHECK(!backend.set_power_mode(llt::PowerMode::Extreme));
+  LLT_CHECK(backend.read_power_mode().first == llt::PowerMode::Performance);
+
+  // The first AC source is offline but a second supply powers the laptop.
+  const auto supplies = env.sysfs / "class/power_supply";
+  llt_test::write_text(supplies / "AC/online", "0\n");
+  llt_test::write_text(supplies / "C0/type", "USB_PD\n");
+  llt_test::write_text(supplies / "C0/online", "1\n");
+  LLT_CHECK(backend.read_ac_online() == true);
+  llt_test::write_text(supplies / "C0/scope", "Device\n");
+  LLT_CHECK(backend.read_ac_online() == false);
+
   // 3. Env override test (LLT_SYSFS_ROOT / LLT_PROC_ROOT)
   ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
   ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
@@ -97,6 +117,7 @@ int main() {
   cfg.on_battery.conservation_mode = true;
   const auto ini_path = env.root / "config.ini";
   LLT_CHECK(llt::save_automation_config(cfg, ini_path).has_value());
+  ::setenv("LLT_SYSTEM_CONFIG", (env.root / "system/config.ini").c_str(), 1);
   ::setenv("LLT_CONFIG_PATH", ini_path.c_str(), 1);
   const auto loaded = llt::load_automation_config();
   LLT_CHECK(loaded.enabled == true);
@@ -213,6 +234,12 @@ int main() {
     llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_types",
                          "Fast Standard [Long_Life]\n");
     LLT_CHECK(b7.read_battery().conservation_mode == true);
+    LLT_CHECK(b7.set_rapid_charge(false));
+    LLT_CHECK(b7.read_battery().conservation_mode == true);
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_types",
+                         "Standard [Long_Life]\n");
+    LLT_CHECK(!b7.read_battery().rapid_charge);
+    LLT_CHECK(!b7.set_rapid_charge(true));
     LLT_CHECK(b7.set_charge_thresholds(75, 80).has_value());
     LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_control_start_threshold") == "75");
     LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_control_end_threshold") == "80");

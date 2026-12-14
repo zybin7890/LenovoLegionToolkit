@@ -36,6 +36,7 @@ class LegionController {
   [[nodiscard]] std::expected<void, std::string> set_fan_curve(int fan_index, const std::vector<FanCurvePoint>& points) const;
   [[nodiscard]] std::expected<void, std::string> set_power_limit(std::string_view attr, int value) const;
   [[nodiscard]] std::expected<void, std::string> set_power_led(int value) const;
+  [[nodiscard]] std::expected<void, std::string> set_automation(const AutomationConfig& cfg) const;
   [[nodiscard]] std::expected<void, std::string> reload_daemon_config() const;
 
  private:

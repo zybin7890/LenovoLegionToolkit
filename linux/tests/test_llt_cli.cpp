@@ -96,6 +96,9 @@ int main() {
   }
   LLT_CHECK(ready);
 
+  const auto disabled = probe.send_raw("SET_AUTOMATION on 500 quiet - - - - - - -");
+  LLT_CHECK(disabled && disabled->find("--no-automation") != std::string::npos);
+
   const auto ver = run_cli({"--version"}, env.sysfs, env.procfs, sock_path);
   LLT_CHECK(ver.exit_code == 0 && ver.output.find("legion-toolkit-cli") != std::string::npos);
 
@@ -169,7 +172,7 @@ int main() {
       ::unsetenv("DISPLAY");
       ::unsetenv("WAYLAND_DISPLAY");
       ::unsetenv("XDG_RUNTIME_DIR");
-      ::setenv("GDK_BACKEND", "x11", 1);
+      ::setenv("QT_QPA_PLATFORM", "offscreen", 1);
       ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
       ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
       ::execl(LLT_GUI_BIN, LLT_GUI_BIN, "--self-test", nullptr);

@@ -1,10 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Lenovo Legion Toolkit
+GenericName[zh_CN]=拯救者硬件控制中心
+Comment[zh_CN]=管理性能模式、电池、键盘灯光和风扇
 GenericName=Hardware & Thermal Manager
 Comment=Control Lenovo Legion thermal modes, battery conservation, RGB keyboard, and fans
 Exec=/usr/bin/legion-toolkit
-Icon=/usr/share/pixmaps/lenovo-legion-toolkit.png
+Icon=lenovo-legion-toolkit
 Terminal=false
 Categories=Settings;HardwareSettings;
 StartupNotify=true

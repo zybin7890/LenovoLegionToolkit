@@ -1,1052 +1,738 @@
 #include "llt/config.hpp"
 #include "llt/controller.hpp"
-#include "llt/types.hpp"
+#include "widgets.hpp"
+#include "extras.hpp"
+#include "llt/machine.h"
+#include <QActionGroup>
+#include <QMap>
+#include <QFileInfo>
+#include <utility>
 
-#include <gtk/gtk.h>
-
-#include <array>
-#include <format>
+#include <QAction>
+#include <QButtonGroup>
+#include <QCloseEvent>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QFile>
+#include <QDir>
+#include <QFutureWatcher>
+#include <QGridLayout>
+#include <QLineEdit>
+#include <QMenu>
+#include <QProcess>
+#include <QProgressBar>
+#include <QSaveFile>
+#include <QScreen>
+#include <QScrollArea>
+#include <QSettings>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QStandardItemModel>
+#include <QStandardPaths>
+#include <QSystemTrayIcon>
+#include <QTimer>
+#include <QtConcurrent/QtConcurrentRun>
+#include <algorithm>
+#include <functional>
 #include <iostream>
-#include <memory>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <vector>
 
 namespace {
+using namespace ui;
+using namespace llt;
+using Mode = PowerMode;
+using Result = std::expected<void, std::string>;
+using Job = std::function<Result(const LegionController&)>;
+constexpr Mode modes[]{Mode::Quiet, Mode::Balanced, Mode::Performance, Mode::Extreme, Mode::Custom};
+const QStringList names{"安静模式", "均衡模式", "性能模式", "极致模式", "自定义模式"};
 
-constexpr const char* kLegionCss = R"CSS(
-window {
-  background-color: #0b0e14;
-  color: #e5e7eb;
-  font-family: "Inter", "Noto Sans", "DejaVu Sans", sans-serif;
+QString state(std::optional<bool> value) {
+  return !value ? "未检测到接口" : *value ? "已开启" : "已关闭";
 }
-headerbar {
-  background: linear-gradient(90deg, #111622, #1b121c);
-  border-bottom: 1px solid #e11d48;
-  color: #f9fafb;
-}
-notebook > header {
-  background-color: #111622;
-  border-bottom: 1px solid #262e40;
-}
-notebook > header > tabs > tab {
-  color: #9ca3af;
-  padding: 8px 16px;
-  font-weight: 600;
-}
-notebook > header > tabs > tab:checked {
-  color: #ffffff;
-  border-bottom: 2px solid #e11d48;
-  background-color: #181e2c;
-}
-.llt-card {
-  background-color: #141923;
-  border: 1px solid #252d3d;
-  border-radius: 10px;
-  padding: 14px;
-}
-.llt-title {
-  color: #f9fafb;
-  font-size: 15px;
-  font-weight: 700;
-}
-.llt-muted {
-  color: #9ca3af;
-  font-size: 12px;
-}
-.llt-value {
-  color: #f3f4f6;
-  font-size: 13px;
-  font-weight: 600;
-}
-.llt-accent {
-  color: #fb7185;
-  font-weight: 700;
-}
-.llt-pill-ok {
-  background-color: #132a20;
-  color: #34d399;
-  border: 1px solid #10b981;
-  border-radius: 12px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 700;
-}
-.llt-pill-warn {
-  background-color: #2c161d;
-  color: #fda4af;
-  border: 1px solid #e11d48;
-  border-radius: 12px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 700;
-}
-button.llt-mode-btn {
-  background-color: #1b2230;
-  color: #d1d5db;
-  border: 1px solid #2f394d;
-  border-radius: 8px;
-  padding: 8px 14px;
-  font-weight: 600;
-}
-button.llt-mode-btn:hover {
-  border-color: #fb7185;
-}
-button.llt-mode-active {
-  background: linear-gradient(135deg, #be123c, #e11d48);
-  color: #ffffff;
-  border: 1px solid #fb7185;
-  border-radius: 8px;
-  padding: 8px 14px;
-  font-weight: 700;
-}
-button.llt-primary {
-  background-color: #e11d48;
-  color: #ffffff;
-  border: 1px solid #fb7185;
-  border-radius: 6px;
-  padding: 6px 12px;
-  font-weight: 600;
-}
-entry, textview, spinbutton, combobox button {
-  background-color: #0f131c;
-  color: #f3f4f6;
-  border: 1px solid #2c3547;
-  border-radius: 6px;
-}
-)CSS";
 
-struct PowerLimitRow {
-  std::string attr_name;
-  GtkWidget* scale{nullptr};
+void addModes(QComboBox* combo) {
+  for (int i = 0; i < 5; i++) combo->addItem(names[i], int(modes[i]));
+}
+
+QSpinBox* spin(int lo, int hi, int value) {
+  auto* s = new QSpinBox;
+  s->setRange(lo, hi);
+  s->setValue(value);
+  return s;
+}
+
+struct Update {
+  SystemSnapshot snap;
+  bool daemon;
+  Result result;
 };
 
-struct AppState {
-  llt::LegionController controller;
-  llt::AutomationConfig config;
-  bool updating_ui{false};
+class Window final : public QWidget {
+  QSettings settings;
+  const bool test;
+  bool dark;
+  QStackedWidget* pages = new QStackedWidget;
+  QButtonGroup* nav = new QButtonGroup(this);
+  QLabel *heading = label("", "title"), *status = label("正在读取设备…", "status");
+  QLabel* feedback = label("");
+  QTimer clearMessage, poll;
+  QSystemTrayIcon* tray = new QSystemTrayIcon(this);
+  QMenu* menu = new QMenu(this);
+  QGridLayout* groups = nullptr;
+  std::array<QWidget*, 4> sections{};
+  bool wide = false;
+  QFutureWatcher<Update> watcher;
+  bool pendingWrite = false;
+  Job queued;
+  SystemSnapshot snapshot;
+  std::vector<std::function<void(const SystemSnapshot&)>> render;
+  Toggle *autoEnabled = nullptr, *themeToggle = nullptr;
+  QComboBox* profile = nullptr;
 
-  GtkWidget* window{nullptr};
-  GtkWidget* status_pill{nullptr};
-  GtkWidget* feedback_label{nullptr};
-
-  // Power mode buttons
-  GtkWidget* btn_quiet{nullptr};
-  GtkWidget* btn_balanced{nullptr};
-  GtkWidget* btn_performance{nullptr};
-  GtkWidget* btn_extreme{nullptr};
-  GtkWidget* btn_custom{nullptr};
-  GtkWidget* power_source_label{nullptr};
-
-  // Custom Power Limits (lenovo-wmi-other firmware-attributes)
-  GtkWidget* power_limits_box{nullptr};
-  std::vector<PowerLimitRow> power_limit_rows;
-  bool power_limits_initialized{false};
-
-  // Battery
-  GtkWidget* bat_summary_label{nullptr};
-  GtkWidget* bat_detail_label{nullptr};
-  GtkWidget* sw_conservation{nullptr};
-  GtkWidget* sw_rapid_charge{nullptr};
-
-  // GPU + Live thermal summary
-  GtkWidget* gpu_label{nullptr};
-  GtkWidget* dash_thermal_label{nullptr};
-
-  // Hardware switches
-  GtkWidget* sw_fn_lock{nullptr};
-  GtkWidget* sw_touchpad{nullptr};
-  GtkWidget* sw_camera{nullptr};
-  GtkWidget* sw_usb_charging{nullptr};
-  GtkWidget* sw_overdrive{nullptr};
-
-  // Keyboard
-  GtkWidget* kbd_info_label{nullptr};
-  GtkWidget* kbd_scale{nullptr};
-  std::array<GtkWidget*, 4> kbd_zone_btns{};
-
-  // Fans & curves
-  GtkWidget* fans_detail_label{nullptr};
-  GtkWidget* fan1_curve_entry{nullptr};
-  GtkWidget* fan2_curve_entry{nullptr};
-
-  // Automation tab
-  GtkWidget* auto_enabled_switch{nullptr};
-  GtkWidget* auto_poll_spin{nullptr};
-  GtkWidget* auto_ac_mode_combo{nullptr};
-  GtkWidget* auto_ac_kbd_spin{nullptr};
-  GtkWidget* auto_bat_mode_combo{nullptr};
-  GtkWidget* auto_bat_kbd_spin{nullptr};
-  GtkWidget* auto_path_label{nullptr};
-
-  guint refresh_timer_id{0};
-};
-
-void set_feedback(AppState* app, const std::string& msg, bool is_error) {
-  if (!app->feedback_label) {
-    return;
+  void showMessage(QString text, bool error = false) {
+    feedback->setText(text);
+    feedback->setStyleSheet(error ? (dark ? "color:#ff9d9d" : "color:#ab1515")
+                                  : "color:palette(highlight)");
+    feedback->show();
+    clearMessage.start(7000);
   }
-  gtk_label_set_text(GTK_LABEL(app->feedback_label), msg.c_str());
-  GtkStyleContext* ctx = gtk_widget_get_style_context(app->feedback_label);
-  if (is_error) {
-    gtk_style_context_add_class(ctx, "llt-accent");
-  } else {
-    gtk_style_context_remove_class(ctx, "llt-accent");
-  }
-}
 
-void update_mode_button_style(GtkWidget* btn, bool active) {
-  if (!btn) {
-    return;
-  }
-  GtkStyleContext* ctx = gtk_widget_get_style_context(btn);
-  if (active) {
-    gtk_style_context_remove_class(ctx, "llt-mode-btn");
-    gtk_style_context_add_class(ctx, "llt-mode-active");
-  } else {
-    gtk_style_context_remove_class(ctx, "llt-mode-active");
-    gtk_style_context_add_class(ctx, "llt-mode-btn");
-  }
-}
-
-void set_switch_safe(GtkWidget* sw, const std::optional<bool>& val) {
-  if (!sw) {
-    return;
-  }
-  gtk_widget_set_sensitive(sw, val.has_value());
-  gtk_switch_set_active(GTK_SWITCH(sw), val.value_or(false));
-}
-
-std::string format_curve_csv(const std::vector<llt::FanCurvePoint>& pts) {
-  std::string out;
-  for (std::size_t i = 0; i < pts.size(); ++i) {
-    if (i > 0) {
-      out += ",";
-    }
-    out += std::format("{}:{}", pts[i].temp_c, pts[i].rpm_or_pct);
-  }
-  return out;
-}
-
-std::vector<llt::FanCurvePoint> parse_curve_csv(std::string_view text) {
-  std::vector<llt::FanCurvePoint> pts;
-  std::istringstream iss{std::string(text)};
-  std::string tok;
-  while (std::getline(iss, tok, ',')) {
-    const auto sep = tok.find(':');
-    if (sep == std::string::npos) {
-      continue;
-    }
-    try {
-      const int t = std::stoi(tok.substr(0, sep));
-      const int v = std::stoi(tok.substr(sep + 1));
-      pts.push_back(llt::FanCurvePoint{t, v});
-    } catch (...) {
-    }
-  }
-  return pts;
-}
-
-void destroy_child_widget(GtkWidget* w, gpointer /*user_data*/) {
-  gtk_widget_destroy(w);
-}
-
-void on_apply_power_limit_clicked(GtkWidget* btn, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  const auto idx = static_cast<std::size_t>(
-      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "limit_index")));
-  if (idx >= app->power_limit_rows.size()) {
-    return;
-  }
-  const auto& row = app->power_limit_rows[idx];
-  const int val = static_cast<int>(gtk_range_get_value(GTK_RANGE(row.scale)));
-  if (const auto res = app->controller.set_power_limit(row.attr_name, val); !res) {
-    set_feedback(app, std::format("{} failed: {}", row.attr_name, res.error()), true);
-  } else {
-    set_feedback(app, std::format("Power limit {} applied: {}", row.attr_name, val), false);
-  }
-}
-
-void sync_power_limits_ui(AppState* app, const std::vector<llt::PowerLimitAttribute>& limits) {
-  if (!app->power_limits_box) {
-    return;
-  }
-  bool same_schema = app->power_limits_initialized &&
-                     app->power_limit_rows.size() == limits.size();
-  if (same_schema) {
-    for (std::size_t i = 0; i < limits.size(); ++i) {
-      if (app->power_limit_rows[i].attr_name != limits[i].name) {
-        same_schema = false;
-        break;
+  // Serialise sysfs reads and writes. A refresh in flight must not lose a user action.
+  void updateData(Job job = {}) {
+    if (job) {
+      if (pendingWrite || queued) {
+        showMessage("请等待当前操作完成", true);
+        return;
       }
+      pages->setEnabled(false);
+      menu->setEnabled(false);
     }
+    if (busy) {
+      if (job) queued = std::move(job);
+      return;
+    }
+    busy = true;
+    pendingWrite = bool(job);
+    watcher.setFuture(QtConcurrent::run([job = std::move(job)] {
+      LegionController ctl;
+      Result result = job ? job(ctl) : Result{};
+      return Update{ctl.get_snapshot(), ctl.using_daemon(), std::move(result)};
+    }));
+  }
+  bool busy = false;
+
+  void finishUpdate() {
+    auto data = watcher.result();
+    busy = false;
+    if (queued) {
+      updateData(std::exchange(queued, Job{}));
+      return;
+    }
+    pages->setEnabled(true);
+    menu->setEnabled(true);
+    if (pendingWrite) {
+      if (data.result)
+        showMessage("已应用设置");
+      else
+        showMessage("操作失败 · " + str(data.result.error()), true);
+      pendingWrite = false;
+    }
+    snapshot = std::move(data.snap);
+    for (auto& fn : render) fn(snapshot);
+    const auto& bat = snapshot.battery;
+    QStringList info;
+    if (bat.ac_online) info << (*bat.ac_online ? "已接通电源" : "使用电池");
+    if (bat.capacity_pct >= 0) info << QString::number(bat.capacity_pct) + "%";
+    info << (data.daemon ? "服务已连接" : "本地模式");
+    status->setText(info.join("   ·   "));
+    tray->setToolTip("Lenovo Legion Toolkit\n" + status->text());
+    if (test) QTimer::singleShot(80, this, [this] { runTest(); });
   }
 
-  if (same_schema) {
-    for (std::size_t i = 0; i < limits.size(); ++i) {
-      GtkWidget* scale = app->power_limit_rows[i].scale;
-      if (scale && !gtk_widget_has_focus(scale)) {
-        gtk_range_set_range(GTK_RANGE(scale),
-                            static_cast<double>(limits[i].min_value),
-                            static_cast<double>(std::max(limits[i].min_value + 1, limits[i].max_value)));
-        gtk_range_set_value(GTK_RANGE(scale), static_cast<double>(limits[i].current_value));
+  QVBoxLayout* page(const QString& name, QVBoxLayout* rail) {
+    int index = pages->count();
+    auto* button = new QToolButton;
+    button->setFixedSize(76, 58);
+    button->setIconSize({24, 24});
+    button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    button->setText(name);
+    button->setCheckable(true);
+    button->setCursor(Qt::PointingHandCursor);
+    nav->addButton(button, index);
+    rail->addWidget(button);
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    auto* body = new QWidget;
+    body->setObjectName("page");
+    auto* v = column(body);
+    v->setAlignment(Qt::AlignTop);
+    v->setContentsMargins(0, 0, 12, 18);
+    scroll->setWidget(body);
+    pages->addWidget(scroll);
+    connect(button, &QToolButton::clicked, this, [this, index, name] {
+      pages->setCurrentIndex(index);
+      heading->setText(name);
+    });
+    return v;
+  }
+
+  void applyTheme() {
+    theme(dark);
+    for (auto* b : nav->buttons())
+      b->setIcon(symbol(nav->id(b), palette().color(QPalette::WindowText)));
+  }
+
+  void layoutGroups() {
+    const bool two = width() > 1070;
+    if (!groups || (groups->count() && two == wide)) return;
+    wide = two;
+    for (int i = 0; i < 4; i++) {
+      groups->removeWidget(sections[i]);
+      groups->addWidget(sections[i], two ? i / 2 : i, two ? i % 2 : 0, Qt::AlignTop);
+    }
+    groups->setColumnStretch(0, 1);
+    groups->setColumnStretch(1, two ? 1 : 0);
+  }
+  void resizeEvent(QResizeEvent* e) override {
+    QWidget::resizeEvent(e);
+    layoutGroups();
+  }
+  void closeEvent(QCloseEvent* e) override {
+    if (tray->isVisible() && QSystemTrayIcon::isSystemTrayAvailable() &&
+        settings.value("tray", true).toBool()) {
+      hide();
+      e->ignore();
+    } else
+      QWidget::closeEvent(e);
+  }
+  void restore() {
+    showNormal();
+    raise();
+    activateWindow();
+  }
+
+  template <class Read, class Write>
+  void toggle(QVBoxLayout* v, QString name, Read read, Write write) {
+    Card card(v, name);
+    auto* b = card.add(new Toggle(name));
+    render.emplace_back([=](const SystemSnapshot& s) {
+      auto value = read(s);
+      b->setEnabled(value.has_value());
+      b->setChecked(value.value_or(false));
+      card.hint(state(value));
+    });
+    connect(b, &Toggle::clicked, this,
+            [this, write](bool on) { updateData([=](auto& ctl) { return write(ctl, on); }); });
+  }
+
+  void dashboard(QVBoxLayout* v) {
+    groups = new QGridLayout;
+    groups->setSpacing(16);
+    v->addLayout(groups);
+    const QStringList titles{"电源", "显卡", "显示", "其他"};
+    std::array<QVBoxLayout*, 4> boxes;
+    for (int i = 0; i < 4; i++) {
+      sections[i] = new QWidget;
+      boxes[i] = column(sections[i]);
+      boxes[i]->addWidget(label(titles[i], "group"));
+    }
+    layoutGroups();
+    auto [power, gpu, display, other] = boxes;
+    Card mode(power, "性能模式");
+    profile = mode.add(new QComboBox);
+    profile->setPlaceholderText("不可用");
+    addModes(profile);
+    connect(profile, &QComboBox::activated, this,
+            [this](int i) { updateData([i](auto& c) { return c.set_power_mode(modes[i]); }); });
+    auto* group = new QActionGroup(menu);
+    std::array<QAction*, 5> actions{};
+    for (int i = 0; i < 5; i++) {
+      auto* a = menu->addAction(names[i]);
+      actions[i] = a;
+      group->addAction(a);
+      a->setCheckable(true);
+      connect(a, &QAction::triggered, this,
+              [this, i] { updateData([i](auto& c) { return c.set_power_mode(modes[i]); }); });
+    }
+    render.emplace_back([this, mode, actions](const SystemSnapshot& s) {
+      const bool present = s.power_mode != Mode::Unknown;
+      mode.hint(present ? str(s.power_mode_source) : "未检测到平台性能配置");
+      profile->setEnabled(present);
+      profile->setCurrentIndex(profile->findData(int(s.power_mode)));
+      for (int i = 0; i < 5; i++) {
+        bool allowed = present && std::ranges::any_of(s.available_power_modes, [i](const auto& n) {
+                         return parse_power_mode(n) == modes[i];
+                       });
+        static_cast<QStandardItemModel*>(profile->model())->item(i)->setEnabled(allowed);
+        actions[i]->setEnabled(allowed);
+        actions[i]->setChecked(s.power_mode == modes[i]);
       }
-    }
-    return;
-  }
-
-  gtk_container_foreach(GTK_CONTAINER(app->power_limits_box), destroy_child_widget, nullptr);
-  app->power_limit_rows.clear();
-  app->power_limits_initialized = true;
-
-  if (limits.empty()) {
-    GtkWidget* empty_lbl = gtk_label_new("No firmware-attributes power limits detected");
-    gtk_widget_set_halign(empty_lbl, GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(empty_lbl), "llt-muted");
-    gtk_box_pack_start(GTK_BOX(app->power_limits_box), empty_lbl, FALSE, FALSE, 0);
-    gtk_widget_show_all(app->power_limits_box);
-    return;
-  }
-
-  for (std::size_t i = 0; i < limits.size(); ++i) {
-    const auto& lim = limits[i];
-    GtkWidget* item_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    GtkWidget* caption = gtk_label_new(
-        std::format("{} ({}..{}, step {}) — {}",
-                    lim.name, lim.min_value, lim.max_value, lim.scalar_increment, lim.display_name)
-            .c_str());
-    gtk_widget_set_halign(caption, GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(caption), "llt-muted");
-    gtk_box_pack_start(GTK_BOX(item_box), caption, FALSE, FALSE, 0);
-
-    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget* scale = gtk_scale_new_with_range(
-        GTK_ORIENTATION_HORIZONTAL,
-        static_cast<double>(lim.min_value),
-        static_cast<double>(std::max(lim.min_value + 1, lim.max_value)),
-        static_cast<double>(std::max(1, lim.scalar_increment)));
-    gtk_scale_set_digits(GTK_SCALE(scale), 0);
-    gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
-    gtk_range_set_value(GTK_RANGE(scale), static_cast<double>(lim.current_value));
-
-    GtkWidget* apply_btn = gtk_button_new_with_label("Apply");
-    gtk_style_context_add_class(gtk_widget_get_style_context(apply_btn), "llt-primary");
-    g_object_set_data(G_OBJECT(apply_btn), "limit_index", GINT_TO_POINTER(static_cast<int>(i)));
-    g_signal_connect(apply_btn, "clicked", G_CALLBACK(on_apply_power_limit_clicked), app);
-
-    gtk_box_pack_start(GTK_BOX(row), scale, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(row), apply_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(item_box), row, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(app->power_limits_box), item_box, FALSE, FALSE, 2);
-
-    app->power_limit_rows.push_back(PowerLimitRow{lim.name, scale});
-  }
-  gtk_widget_show_all(app->power_limits_box);
-}
-
-void refresh_ui(AppState* app) {
-  if (!app) {
-    return;
-  }
-  app->updating_ui = true;
-  const auto snap = app->controller.get_snapshot();
-  const bool daemon_ok = app->controller.using_daemon();
-
-  if (app->status_pill) {
-    GtkStyleContext* ctx = gtk_widget_get_style_context(app->status_pill);
-    if (daemon_ok) {
-      gtk_label_set_text(GTK_LABEL(app->status_pill), "DAEMON CONNECTED");
-      gtk_style_context_remove_class(ctx, "llt-pill-warn");
-      gtk_style_context_add_class(ctx, "llt-pill-ok");
-    } else {
-      gtk_label_set_text(GTK_LABEL(app->status_pill), "DIRECT SYSFS");
-      gtk_style_context_remove_class(ctx, "llt-pill-ok");
-      gtk_style_context_add_class(ctx, "llt-pill-warn");
-    }
-  }
-
-  update_mode_button_style(app->btn_quiet, snap.power_mode == llt::PowerMode::Quiet);
-  update_mode_button_style(app->btn_balanced, snap.power_mode == llt::PowerMode::Balanced);
-  update_mode_button_style(app->btn_performance, snap.power_mode == llt::PowerMode::Performance);
-  update_mode_button_style(app->btn_extreme, snap.power_mode == llt::PowerMode::Extreme);
-  update_mode_button_style(app->btn_custom, snap.power_mode == llt::PowerMode::Custom);
-  if (app->power_source_label) {
-    gtk_label_set_text(
-        GTK_LABEL(app->power_source_label),
-        std::format("Active: {} (source: {})", llt::to_string(snap.power_mode), snap.power_mode_source)
-            .c_str());
-  }
-
-  sync_power_limits_ui(app, snap.power_limits);
-
-  // Battery
-  if (app->bat_summary_label && app->bat_detail_label) {
-    const auto& b = snap.battery;
-    if (!b.present) {
-      gtk_label_set_text(GTK_LABEL(app->bat_summary_label), "Battery: Not detected");
-      gtk_label_set_text(
-          GTK_LABEL(app->bat_detail_label),
-          std::format("AC Online: {}",
-                      b.ac_online.has_value() ? (*b.ac_online ? "Yes" : "No") : "Unknown")
-              .c_str());
-    } else {
-      gtk_label_set_text(
-          GTK_LABEL(app->bat_summary_label),
-          std::format("{} — {}% ({}) | AC: {}",
-                      b.name, b.capacity_pct, b.status,
-                      b.ac_online.has_value() ? (*b.ac_online ? "Plugged" : "Battery") : "Unknown")
-              .c_str());
-      std::string extra;
-      if (b.charge_type.has_value()) {
-        extra += std::format(" | Charge Type: {}", *b.charge_type);
-      }
-      if (b.charge_start_threshold.has_value() || b.charge_end_threshold.has_value()) {
-        extra += std::format(" | Thresholds: {}-{}%",
-                             b.charge_start_threshold.value_or(0),
-                             b.charge_end_threshold.value_or(100));
-      }
-      gtk_label_set_text(
-          GTK_LABEL(app->bat_detail_label),
-          std::format("Power: {:.2f} W | Voltage: {:.2f} V | Temp: {} | Cycles: {} | Health: {:.1f}%{}",
-                      b.power_watts,
-                      b.voltage_volts,
-                      b.has_temp ? std::format("{:.1f} C", b.temp_celsius) : "N/A",
-                      b.cycle_count >= 0 ? std::to_string(b.cycle_count) : "N/A",
-                      b.health_pct >= 0.0 ? b.health_pct : 0.0,
-                      extra)
-              .c_str());
-    }
-  }
-  set_switch_safe(app->sw_conservation, snap.battery.conservation_mode);
-  set_switch_safe(app->sw_rapid_charge, snap.battery.rapid_charge);
-
-  // GPU
-  if (app->gpu_label) {
-    std::ostringstream gss;
-    gss << "Mode: " << snap.gpu.mode_summary;
-    for (const auto& d : snap.gpu.devices) {
-      gss << std::format("\n• {} {} [{}] ({}) power={} ({})",
-                         d.slot,
-                         d.vendor_name,
-                         d.device_id,
-                         d.drm_card.empty() ? "pci" : d.drm_card,
-                         d.runtime_status,
-                         d.power_state);
-    }
-    if (!snap.gpu.blockers.empty()) {
-      gss << "\nActive dGPU holders:";
-      for (const auto& blk : snap.gpu.blockers) {
-        gss << std::format("\n  - {} (pid {}) -> {}", blk.name, blk.pid, blk.device);
-      }
-    }
-    gtk_label_set_text(GTK_LABEL(app->gpu_label), gss.str().c_str());
-  }
-
-  // Switches
-  set_switch_safe(app->sw_fn_lock, snap.switches.fn_lock);
-  set_switch_safe(app->sw_touchpad, snap.switches.touchpad);
-  set_switch_safe(app->sw_camera, snap.switches.camera_power);
-  set_switch_safe(app->sw_usb_charging, snap.switches.usb_charging);
-  set_switch_safe(app->sw_overdrive, snap.switches.overdrive);
-
-  // Keyboard
-  if (app->kbd_info_label && app->kbd_scale) {
-    const auto& k = snap.keyboard;
-    if (k.available) {
-      gtk_label_set_text(
-          GTK_LABEL(app->kbd_info_label),
-          std::format("{} — brightness {}/{}", k.device_name, k.brightness, k.max_brightness)
-              .c_str());
-      gtk_range_set_range(GTK_RANGE(app->kbd_scale), 0.0,
-                          static_cast<double>(std::max(1, k.max_brightness)));
-      gtk_range_set_value(GTK_RANGE(app->kbd_scale), static_cast<double>(k.brightness));
-      gtk_widget_set_sensitive(app->kbd_scale, TRUE);
-    } else {
-      gtk_label_set_text(GTK_LABEL(app->kbd_info_label), "No keyboard backlight sysfs LED found");
-      gtk_widget_set_sensitive(app->kbd_scale, FALSE);
-    }
-    for (std::size_t i = 0; i < 4; ++i) {
-      if (app->kbd_zone_btns[i]) {
-        GdkRGBA rgba{
-            static_cast<double>(k.zones[i].r) / 255.0,
-            static_cast<double>(k.zones[i].g) / 255.0,
-            static_cast<double>(k.zones[i].b) / 255.0,
-            1.0,
-        };
-        gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(app->kbd_zone_btns[i]), &rgba);
-        gtk_widget_set_sensitive(app->kbd_zone_btns[i], k.supports_rgb_zones ? TRUE : FALSE);
-      }
-    }
-  }
-
-  // Thermals & Fans
-  const std::string thermal_txt = llt::format_fans_human(snap.thermals);
-  if (app->dash_thermal_label) {
-    gtk_label_set_text(GTK_LABEL(app->dash_thermal_label), thermal_txt.c_str());
-  }
-  if (app->fans_detail_label) {
-    gtk_label_set_text(GTK_LABEL(app->fans_detail_label), thermal_txt.c_str());
-  }
-  if (app->fan1_curve_entry && !gtk_widget_has_focus(app->fan1_curve_entry)) {
-    gtk_entry_set_text(GTK_ENTRY(app->fan1_curve_entry),
-                       format_curve_csv(snap.thermals.fan1_curve).c_str());
-  }
-  if (app->fan2_curve_entry && !gtk_widget_has_focus(app->fan2_curve_entry)) {
-    gtk_entry_set_text(GTK_ENTRY(app->fan2_curve_entry),
-                       format_curve_csv(snap.thermals.fan2_curve).c_str());
-  }
-
-  app->updating_ui = false;
-}
-
-void on_mode_clicked(GtkWidget* btn, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  const auto mode_val = static_cast<llt::PowerMode>(
-      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "power_mode")));
-  if (const auto res = app->controller.set_power_mode(mode_val); !res) {
-    set_feedback(app, "Mode change failed: " + res.error(), true);
-  } else {
-    set_feedback(app, std::format("Power mode set to {}", llt::to_string(mode_val)), false);
-  }
-  refresh_ui(app);
-}
-
-gboolean on_conservation_toggled(GtkSwitch* /*sw*/, gboolean state, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  if (app->updating_ui) {
-    return FALSE;
-  }
-  if (const auto res = app->controller.set_conservation_mode(state != FALSE); !res) {
-    set_feedback(app, "Conservation failed: " + res.error(), true);
-  } else {
-    set_feedback(app, std::format("Conservation mode {}", state ? "enabled" : "disabled"), false);
-  }
-  refresh_ui(app);
-  return FALSE;
-}
-
-gboolean on_rapid_toggled(GtkSwitch* /*sw*/, gboolean state, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  if (app->updating_ui) {
-    return FALSE;
-  }
-  if (const auto res = app->controller.set_rapid_charge(state != FALSE); !res) {
-    set_feedback(app, "Rapid charge failed: " + res.error(), true);
-  } else {
-    set_feedback(app, std::format("Rapid charge {}", state ? "enabled" : "disabled"), false);
-  }
-  refresh_ui(app);
-  return FALSE;
-}
-
-gboolean on_hw_switch_toggled(GtkSwitch* sw, gboolean state, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  if (app->updating_ui) {
-    return FALSE;
-  }
-  const auto hw = static_cast<llt::HardwareSwitch>(
-      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(sw), "hw_switch")));
-  if (const auto res = app->controller.set_hardware_switch(hw, state != FALSE); !res) {
-    set_feedback(app, std::format("{} failed: {}", llt::to_cli_name(hw), res.error()), true);
-  } else {
-    set_feedback(app, std::format("{} -> {}", llt::to_cli_name(hw), state ? "on" : "off"), false);
-  }
-  refresh_ui(app);
-  return FALSE;
-}
-
-void on_kbd_preset_clicked(GtkWidget* btn, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  const auto preset = static_cast<llt::KbdPreset>(
-      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "kbd_preset")));
-  if (const auto res = app->controller.set_kbd_preset(preset); !res) {
-    set_feedback(app, "Kbd preset failed: " + res.error(), true);
-  } else {
-    set_feedback(app, "Keyboard backlight updated", false);
-  }
-  refresh_ui(app);
-}
-
-void on_kbd_scale_changed(GtkRange* range, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  if (app->updating_ui) {
-    return;
-  }
-  const int val = static_cast<int>(gtk_range_get_value(range));
-  if (const auto res = app->controller.set_kbd_brightness(val); !res) {
-    set_feedback(app, "Kbd brightness failed: " + res.error(), true);
-  } else {
-    set_feedback(app, std::format("Keyboard brightness set to {}", val), false);
-  }
-}
-
-void on_apply_rgb_clicked(GtkWidget* /*btn*/, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  std::array<llt::RgbColor, 4> zones{};
-  for (std::size_t i = 0; i < 4; ++i) {
-    GdkRGBA rgba{};
-    gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(app->kbd_zone_btns[i]), &rgba);
-    zones[i] = llt::RgbColor{
-        static_cast<std::uint8_t>(rgba.red * 255.0 + 0.5),
-        static_cast<std::uint8_t>(rgba.green * 255.0 + 0.5),
-        static_cast<std::uint8_t>(rgba.blue * 255.0 + 0.5),
+    });
+    toggle(
+        power, "电池养护模式", [](auto& s) { return s.battery.conservation_mode; },
+        [](auto& c, bool on) { return c.set_conservation_mode(on); });
+    toggle(
+        power, "快速充电", [](auto& s) { return s.battery.rapid_charge; },
+        [](auto& c, bool on) { return c.set_rapid_charge(on); });
+    auto hw = [this](auto* v, QString name, HardwareSwitch sw, auto field) {
+      toggle(
+          v, name, [field](auto& s) { return s.switches.*field; },
+          [sw](auto& c, bool on) { return c.set_hardware_switch(sw, on); });
     };
-  }
-  if (const auto res = app->controller.set_kbd_rgb_zones(zones); !res) {
-    set_feedback(app, "RGB update failed: " + res.error(), true);
-  } else {
-    set_feedback(app, "4-Zone RGB updated", false);
-  }
-}
-
-void on_apply_curve_clicked(GtkWidget* btn, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  const int fan_idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "fan_index"));
-  GtkWidget* entry = (fan_idx == 1) ? app->fan1_curve_entry : app->fan2_curve_entry;
-  const std::string text = gtk_entry_get_text(GTK_ENTRY(entry));
-  const auto pts = parse_curve_csv(text);
-  if (pts.empty()) {
-    set_feedback(app, "Enter points as temp:value,temp:value (e.g. 45:1800,70:3600)", true);
-    return;
-  }
-  if (const auto res = app->controller.set_fan_curve(fan_idx, pts); !res) {
-    set_feedback(app, std::format("Fan {} curve failed: {}", fan_idx, res.error()), true);
-  } else {
-    set_feedback(app, std::format("Fan {} curve applied", fan_idx), false);
-  }
-}
-
-int mode_to_combo_index(const std::optional<llt::PowerMode>& m) {
-  if (!m) return 1;
-  switch (*m) {
-    case llt::PowerMode::Quiet:
-      return 0;
-    case llt::PowerMode::Balanced:
-      return 1;
-    case llt::PowerMode::Performance:
-      return 2;
-    case llt::PowerMode::Extreme:
-      return 3;
-    case llt::PowerMode::Custom:
-      return 4;
-    case llt::PowerMode::Unknown:
-      return 1;
-  }
-  return 1;
-}
-
-llt::PowerMode combo_index_to_mode(int idx) {
-  switch (idx) {
-    case 0:
-      return llt::PowerMode::Quiet;
-    case 1:
-      return llt::PowerMode::Balanced;
-    case 2:
-      return llt::PowerMode::Performance;
-    case 3:
-      return llt::PowerMode::Extreme;
-    case 4:
-      return llt::PowerMode::Custom;
-    default:
-      return llt::PowerMode::Balanced;
-  }
-}
-
-void on_save_automation_clicked(GtkWidget* /*btn*/, gpointer user_data) {
-  auto* app = static_cast<AppState*>(user_data);
-  app->config.enabled = gtk_switch_get_active(GTK_SWITCH(app->auto_enabled_switch)) != FALSE;
-  app->config.poll_interval_ms =
-      static_cast<int>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(app->auto_poll_spin)));
-  app->config.on_ac.power_mode = combo_index_to_mode(
-      gtk_combo_box_get_active(GTK_COMBO_BOX(app->auto_ac_mode_combo)));
-  app->config.on_ac.kbd_brightness =
-      static_cast<int>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(app->auto_ac_kbd_spin)));
-  app->config.on_battery.power_mode = combo_index_to_mode(
-      gtk_combo_box_get_active(GTK_COMBO_BOX(app->auto_bat_mode_combo)));
-  app->config.on_battery.kbd_brightness =
-      static_cast<int>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(app->auto_bat_kbd_spin)));
-
-  const auto target = llt::user_config_path();
-  if (const auto res = llt::save_automation_config(app->config, target); !res) {
-    set_feedback(app, "Save config failed: " + res.error(), true);
-    return;
-  }
-  (void)app->controller.reload_daemon_config();
-  gtk_label_set_text(GTK_LABEL(app->auto_path_label),
-                     std::format("Saved to {}", target.string()).c_str());
-  set_feedback(app, "Automation config saved and daemon reloaded", false);
-}
-
-void on_refresh_clicked(GtkWidget* /*btn*/, gpointer user_data) {
-  refresh_ui(static_cast<AppState*>(user_data));
-}
-
-gboolean on_periodic_refresh(gpointer user_data) {
-  refresh_ui(static_cast<AppState*>(user_data));
-  return G_SOURCE_CONTINUE;
-}
-
-GtkWidget* make_card(const char* title, GtkWidget** out_box) {
-  GtkWidget* frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-  gtk_style_context_add_class(gtk_widget_get_style_context(frame), "llt-card");
-  GtkWidget* lbl = gtk_label_new(title);
-  gtk_widget_set_halign(lbl, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "llt-title");
-  gtk_box_pack_start(GTK_BOX(frame), lbl, FALSE, FALSE, 0);
-  *out_box = frame;
-  return frame;
-}
-
-GtkWidget* add_switch_row(GtkWidget* parent, const char* label_text, GCallback cb, AppState* app,
-                          const char* data_key = nullptr, int data_val = 0) {
-  GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget* lbl = gtk_label_new(label_text);
-  gtk_widget_set_halign(lbl, GTK_ALIGN_START);
-  gtk_box_pack_start(GTK_BOX(row), lbl, TRUE, TRUE, 0);
-  GtkWidget* sw = gtk_switch_new();
-  if (data_key) {
-    g_object_set_data(G_OBJECT(sw), data_key, GINT_TO_POINTER(data_val));
-  }
-  g_signal_connect(sw, "state-set", cb, app);
-  gtk_box_pack_end(GTK_BOX(row), sw, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(parent), row, FALSE, FALSE, 2);
-  return sw;
-}
-
-GtkWidget* make_mode_combo(int active_idx) {
-  GtkWidget* combo = gtk_combo_box_text_new();
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "quiet");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "balanced");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "performance");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "extreme");
-  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "custom");
-  gtk_combo_box_set_active(GTK_COMBO_BOX(combo), active_idx);
-  return combo;
-}
-
-void build_ui(AppState* app) {
-  GtkCssProvider* provider = gtk_css_provider_new();
-  gtk_css_provider_load_from_data(provider, kLegionCss, -1, nullptr);
-  if (GdkScreen* screen = gdk_screen_get_default()) {
-    gtk_style_context_add_provider_for_screen(
-        screen, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  }
-  g_object_unref(provider);
-
-  app->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(app->window), "Lenovo Legion Toolkit");
-  gtk_window_set_default_size(GTK_WINDOW(app->window), 920, 680);
-
-  GtkWidget* header = gtk_header_bar_new();
-  gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
-  gtk_header_bar_set_title(GTK_HEADER_BAR(header), "Lenovo Legion Toolkit");
-  gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header), "Linux C++26 Hardware Control");
-
-  app->status_pill = gtk_label_new("CHECKING...");
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->status_pill), "llt-pill-warn");
-  gtk_header_bar_pack_start(GTK_HEADER_BAR(header), app->status_pill);
-
-  GtkWidget* refresh_btn = gtk_button_new_with_label("Refresh");
-  gtk_style_context_add_class(gtk_widget_get_style_context(refresh_btn), "llt-mode-btn");
-  g_signal_connect(refresh_btn, "clicked", G_CALLBACK(on_refresh_clicked), app);
-  gtk_header_bar_pack_end(GTK_HEADER_BAR(header), refresh_btn);
-
-  gtk_window_set_titlebar(GTK_WINDOW(app->window), header);
-
-  GtkWidget* root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-  gtk_container_set_border_width(GTK_CONTAINER(root_box), 10);
-  gtk_container_add(GTK_CONTAINER(app->window), root_box);
-
-  GtkWidget* notebook = gtk_notebook_new();
-  gtk_box_pack_start(GTK_BOX(root_box), notebook, TRUE, TRUE, 0);
-
-  // --- Tab 1: Dashboard ---
-  GtkWidget* dash_scroll = gtk_scrolled_window_new(nullptr, nullptr);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(dash_scroll),
-                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  GtkWidget* dash_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-  gtk_container_set_border_width(GTK_CONTAINER(dash_page), 12);
-  gtk_container_add(GTK_CONTAINER(dash_scroll), dash_page);
-
-  GtkWidget* mode_card = nullptr;
-  make_card("Thermal / Power Mode", &mode_card);
-  GtkWidget* mode_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  auto make_mode_btn = [&](const char* label, llt::PowerMode m) {
-    GtkWidget* b = gtk_button_new_with_label(label);
-    g_object_set_data(G_OBJECT(b), "power_mode", GINT_TO_POINTER(static_cast<int>(m)));
-    g_signal_connect(b, "clicked", G_CALLBACK(on_mode_clicked), app);
-    gtk_box_pack_start(GTK_BOX(mode_row), b, TRUE, TRUE, 0);
-    return b;
-  };
-  app->btn_quiet = make_mode_btn("Quiet", llt::PowerMode::Quiet);
-  app->btn_balanced = make_mode_btn("Balanced", llt::PowerMode::Balanced);
-  app->btn_performance = make_mode_btn("Performance", llt::PowerMode::Performance);
-  app->btn_extreme = make_mode_btn("Extreme", llt::PowerMode::Extreme);
-  app->btn_custom = make_mode_btn("Custom", llt::PowerMode::Custom);
-  gtk_box_pack_start(GTK_BOX(mode_card), mode_row, FALSE, FALSE, 0);
-  app->power_source_label = gtk_label_new("Active: unknown");
-  gtk_widget_set_halign(app->power_source_label, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->power_source_label), "llt-muted");
-  gtk_box_pack_start(GTK_BOX(mode_card), app->power_source_label, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(dash_page), mode_card, FALSE, FALSE, 0);
-
-  GtkWidget* limits_card = nullptr;
-  make_card("Custom Power Limits (lenovo-wmi-other)", &limits_card);
-  app->power_limits_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  gtk_box_pack_start(GTK_BOX(limits_card), app->power_limits_box, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(dash_page), limits_card, FALSE, FALSE, 0);
-
-  GtkWidget* bat_card = nullptr;
-  make_card("Battery & Power Delivery", &bat_card);
-  app->bat_summary_label = gtk_label_new("Battery: reading...");
-  gtk_widget_set_halign(app->bat_summary_label, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->bat_summary_label), "llt-value");
-  app->bat_detail_label = gtk_label_new("");
-  gtk_widget_set_halign(app->bat_detail_label, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->bat_detail_label), "llt-muted");
-  gtk_box_pack_start(GTK_BOX(bat_card), app->bat_summary_label, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(bat_card), app->bat_detail_label, FALSE, FALSE, 0);
-  app->sw_conservation = add_switch_row(
-      bat_card, "Battery Conservation Mode (Limit ~80%)", G_CALLBACK(on_conservation_toggled), app);
-  app->sw_rapid_charge = add_switch_row(
-      bat_card, "Rapid Charge", G_CALLBACK(on_rapid_toggled), app);
-  gtk_box_pack_start(GTK_BOX(dash_page), bat_card, FALSE, FALSE, 0);
-
-  GtkWidget* bottom_split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget* gpu_card = nullptr;
-  make_card("GPU Hybrid / dGPU State", &gpu_card);
-  app->gpu_label = gtk_label_new("Inspecting DRM/PCI...");
-  gtk_widget_set_halign(app->gpu_label, GTK_ALIGN_START);
-  gtk_label_set_line_wrap(GTK_LABEL(app->gpu_label), TRUE);
-  gtk_box_pack_start(GTK_BOX(gpu_card), app->gpu_label, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(bottom_split), gpu_card, TRUE, TRUE, 0);
-
-  GtkWidget* therm_card = nullptr;
-  make_card("Live Temps & Fans", &therm_card);
-  app->dash_thermal_label = gtk_label_new("Reading hwmon...");
-  gtk_widget_set_halign(app->dash_thermal_label, GTK_ALIGN_START);
-  gtk_box_pack_start(GTK_BOX(therm_card), app->dash_thermal_label, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(bottom_split), therm_card, TRUE, TRUE, 0);
-
-  gtk_box_pack_start(GTK_BOX(dash_page), bottom_split, TRUE, TRUE, 0);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), dash_scroll, gtk_label_new("Dashboard"));
-
-  // --- Tab 2: Hardware & Keyboard ---
-  GtkWidget* hw_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-  gtk_container_set_border_width(GTK_CONTAINER(hw_page), 12);
-
-  GtkWidget* sw_card = nullptr;
-  make_card("Hardware Switches", &sw_card);
-  app->sw_fn_lock = add_switch_row(sw_card, "Fn Lock", G_CALLBACK(on_hw_switch_toggled), app,
-                                   "hw_switch", static_cast<int>(llt::HardwareSwitch::FnLock));
-  app->sw_touchpad = add_switch_row(sw_card, "Touchpad Enabled", G_CALLBACK(on_hw_switch_toggled), app,
-                                    "hw_switch", static_cast<int>(llt::HardwareSwitch::Touchpad));
-  app->sw_camera = add_switch_row(sw_card, "Camera Power", G_CALLBACK(on_hw_switch_toggled), app,
-                                  "hw_switch", static_cast<int>(llt::HardwareSwitch::CameraPower));
-  app->sw_usb_charging = add_switch_row(
-      sw_card, "Always-On USB Charging", G_CALLBACK(on_hw_switch_toggled), app,
-      "hw_switch", static_cast<int>(llt::HardwareSwitch::UsbCharging));
-  app->sw_overdrive = add_switch_row(sw_card, "Display Overdrive", G_CALLBACK(on_hw_switch_toggled),
-                                     app, "hw_switch", static_cast<int>(llt::HardwareSwitch::Overdrive));
-  gtk_box_pack_start(GTK_BOX(hw_page), sw_card, FALSE, FALSE, 0);
-
-  GtkWidget* kbd_card = nullptr;
-  make_card("Keyboard Backlight & 4-Zone RGB", &kbd_card);
-  app->kbd_info_label = gtk_label_new("Keyboard backlight");
-  gtk_widget_set_halign(app->kbd_info_label, GTK_ALIGN_START);
-  gtk_box_pack_start(GTK_BOX(kbd_card), app->kbd_info_label, FALSE, FALSE, 0);
-
-  GtkWidget* kbd_btn_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  auto make_kbd_btn = [&](const char* lbl, llt::KbdPreset p) {
-    GtkWidget* b = gtk_button_new_with_label(lbl);
-    gtk_style_context_add_class(gtk_widget_get_style_context(b), "llt-mode-btn");
-    g_object_set_data(G_OBJECT(b), "kbd_preset", GINT_TO_POINTER(static_cast<int>(p)));
-    g_signal_connect(b, "clicked", G_CALLBACK(on_kbd_preset_clicked), app);
-    gtk_box_pack_start(GTK_BOX(kbd_btn_row), b, TRUE, TRUE, 0);
-  };
-  make_kbd_btn("Off", llt::KbdPreset::Off);
-  make_kbd_btn("Low", llt::KbdPreset::Low);
-  make_kbd_btn("High", llt::KbdPreset::High);
-  gtk_box_pack_start(GTK_BOX(kbd_card), kbd_btn_row, FALSE, FALSE, 0);
-
-  app->kbd_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 2, 1);
-  g_signal_connect(app->kbd_scale, "value-changed", G_CALLBACK(on_kbd_scale_changed), app);
-  gtk_box_pack_start(GTK_BOX(kbd_card), app->kbd_scale, FALSE, FALSE, 0);
-
-  GtkWidget* rgb_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  for (std::size_t i = 0; i < 4; ++i) {
-    app->kbd_zone_btns[i] = gtk_color_button_new();
-    gtk_box_pack_start(GTK_BOX(rgb_row), app->kbd_zone_btns[i], TRUE, TRUE, 0);
-  }
-  GtkWidget* apply_rgb = gtk_button_new_with_label("Apply 4-Zone RGB");
-  gtk_style_context_add_class(gtk_widget_get_style_context(apply_rgb), "llt-primary");
-  g_signal_connect(apply_rgb, "clicked", G_CALLBACK(on_apply_rgb_clicked), app);
-  gtk_box_pack_start(GTK_BOX(rgb_row), apply_rgb, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(kbd_card), rgb_row, FALSE, FALSE, 0);
-
-  gtk_box_pack_start(GTK_BOX(hw_page), kbd_card, FALSE, FALSE, 0);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), hw_page, gtk_label_new("Hardware & RGB"));
-
-  // --- Tab 3: Fans & Curves ---
-  GtkWidget* fans_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-  gtk_container_set_border_width(GTK_CONTAINER(fans_page), 12);
-  GtkWidget* fans_card = nullptr;
-  make_card("hwmon Sensors & Fan RPMs", &fans_card);
-  app->fans_detail_label = gtk_label_new("Scanning hwmon...");
-  gtk_widget_set_halign(app->fans_detail_label, GTK_ALIGN_START);
-  gtk_box_pack_start(GTK_BOX(fans_card), app->fans_detail_label, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(fans_page), fans_card, FALSE, FALSE, 0);
-
-  GtkWidget* curve_card = nullptr;
-  make_card("Custom Fan Curves (tempC:rpm_or_pwm, ...)", &curve_card);
-  GtkWidget* f1_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  app->fan1_curve_entry = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(app->fan1_curve_entry), "45:1800,60:2800,80:4200");
-  GtkWidget* f1_btn = gtk_button_new_with_label("Apply Fan 1");
-  gtk_style_context_add_class(gtk_widget_get_style_context(f1_btn), "llt-primary");
-  g_object_set_data(G_OBJECT(f1_btn), "fan_index", GINT_TO_POINTER(1));
-  g_signal_connect(f1_btn, "clicked", G_CALLBACK(on_apply_curve_clicked), app);
-  gtk_box_pack_start(GTK_BOX(f1_row), gtk_label_new("Fan 1:"), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(f1_row), app->fan1_curve_entry, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(f1_row), f1_btn, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(curve_card), f1_row, FALSE, FALSE, 0);
-
-  GtkWidget* f2_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  app->fan2_curve_entry = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(app->fan2_curve_entry), "45:1800,60:2800,80:4200");
-  GtkWidget* f2_btn = gtk_button_new_with_label("Apply Fan 2");
-  gtk_style_context_add_class(gtk_widget_get_style_context(f2_btn), "llt-primary");
-  g_object_set_data(G_OBJECT(f2_btn), "fan_index", GINT_TO_POINTER(2));
-  g_signal_connect(f2_btn, "clicked", G_CALLBACK(on_apply_curve_clicked), app);
-  gtk_box_pack_start(GTK_BOX(f2_row), gtk_label_new("Fan 2:"), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(f2_row), app->fan2_curve_entry, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(f2_row), f2_btn, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(curve_card), f2_row, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(fans_page), curve_card, FALSE, FALSE, 0);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), fans_page, gtk_label_new("Fans & Curves"));
-
-  // --- Tab 4: Automation ---
-  app->config = llt::load_automation_config();
-  GtkWidget* auto_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-  gtk_container_set_border_width(GTK_CONTAINER(auto_page), 12);
-  GtkWidget* auto_card = nullptr;
-  make_card("AC Plug / Unplug Automation Rules", &auto_card);
-
-  GtkWidget* en_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_box_pack_start(GTK_BOX(en_row), gtk_label_new("Enable AC Automation"), TRUE, TRUE, 0);
-  app->auto_enabled_switch = gtk_switch_new();
-  gtk_switch_set_active(GTK_SWITCH(app->auto_enabled_switch), app->config.enabled);
-  gtk_box_pack_end(GTK_BOX(en_row), app->auto_enabled_switch, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(auto_card), en_row, FALSE, FALSE, 0);
-
-  GtkWidget* poll_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_box_pack_start(GTK_BOX(poll_row), gtk_label_new("Poll Interval (ms)"), TRUE, TRUE, 0);
-  app->auto_poll_spin = gtk_spin_button_new_with_range(250, 60000, 250);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->auto_poll_spin), app->config.poll_interval_ms);
-  gtk_box_pack_end(GTK_BOX(poll_row), app->auto_poll_spin, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(auto_card), poll_row, FALSE, FALSE, 0);
-
-  GtkWidget* ac_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_box_pack_start(GTK_BOX(ac_row), gtk_label_new("On AC Power -> Mode / Kbd:"), TRUE, TRUE, 0);
-  app->auto_ac_mode_combo = make_mode_combo(mode_to_combo_index(app->config.on_ac.power_mode));
-  app->auto_ac_kbd_spin = gtk_spin_button_new_with_range(0, 255, 1);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->auto_ac_kbd_spin),
-                            app->config.on_ac.kbd_brightness.value_or(2));
-  gtk_box_pack_end(GTK_BOX(ac_row), app->auto_ac_kbd_spin, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(ac_row), app->auto_ac_mode_combo, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(auto_card), ac_row, FALSE, FALSE, 0);
-
-  GtkWidget* bat_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_box_pack_start(GTK_BOX(bat_row), gtk_label_new("On Battery -> Mode / Kbd:"), TRUE, TRUE, 0);
-  app->auto_bat_mode_combo =
-      make_mode_combo(mode_to_combo_index(app->config.on_battery.power_mode));
-  app->auto_bat_kbd_spin = gtk_spin_button_new_with_range(0, 255, 1);
-  gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->auto_bat_kbd_spin),
-                            app->config.on_battery.kbd_brightness.value_or(1));
-  gtk_box_pack_end(GTK_BOX(bat_row), app->auto_bat_kbd_spin, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(bat_row), app->auto_bat_mode_combo, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(auto_card), bat_row, FALSE, FALSE, 0);
-
-  GtkWidget* save_btn = gtk_button_new_with_label("Save Config & Reload Daemon");
-  gtk_style_context_add_class(gtk_widget_get_style_context(save_btn), "llt-primary");
-  g_signal_connect(save_btn, "clicked", G_CALLBACK(on_save_automation_clicked), app);
-  gtk_box_pack_start(GTK_BOX(auto_card), save_btn, FALSE, FALSE, 4);
-
-  app->auto_path_label = gtk_label_new(
-      std::format("Config source: {}",
-                  app->config.loaded_from.empty() ? llt::user_config_path().string()
-                                                  : app->config.loaded_from)
-          .c_str());
-  gtk_widget_set_halign(app->auto_path_label, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->auto_path_label), "llt-muted");
-  gtk_box_pack_start(GTK_BOX(auto_card), app->auto_path_label, FALSE, FALSE, 0);
-
-  gtk_box_pack_start(GTK_BOX(auto_page), auto_card, FALSE, FALSE, 0);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), auto_page, gtk_label_new("Automation"));
-
-  app->feedback_label = gtk_label_new("Ready");
-  gtk_widget_set_halign(app->feedback_label, GTK_ALIGN_START);
-  gtk_style_context_add_class(gtk_widget_get_style_context(app->feedback_label), "llt-muted");
-  gtk_box_pack_end(GTK_BOX(root_box), app->feedback_label, FALSE, FALSE, 0);
-
-  refresh_ui(app);
-}
-
-int run_self_test(int argc, char* argv[]) {
-  auto app = std::make_unique<AppState>();
-  const auto snap = app->controller.get_snapshot();
-  if (llt::to_json(snap).empty()) {
-    std::cerr << "GUI self-test failed core snapshot\n";
-    return 1;
-  }
-  const auto parsed = llt::parse_automation_ini(llt::serialize_automation_ini(llt::load_automation_config()));
-  if (!parsed) {
-    std::cerr << "GUI self-test failed config roundtrip\n";
-    return 1;
+    hw(power, "关机 USB 供电", HardwareSwitch::UsbCharging, &HardwareSwitchesState::usb_charging);
+    Card graphics(gpu, "显卡工作模式"), chips(gpu, "图形设备"), blockers(gpu, "独显占用进程");
+    render.emplace_back([=](const SystemSnapshot& s) {
+      const auto& g = s.gpu;
+      QStringList devices, tasks;
+      graphics.hint(g.hybrid_mode ? (*g.hybrid_mode ? "混合模式" : "独显直连") : str(g.mode_summary));
+      for (const auto& d : g.devices)
+        devices << str(d.vendor_name + "  " + d.slot + "  " + d.driver_model + "  " + d.power_state);
+      chips.hint(devices.isEmpty() ? "未发现图形设备" : devices.join('\n'));
+      for (const auto& b : g.blockers) tasks << QString("%1   PID %2").arg(str(b.name)).arg(b.pid);
+      blockers.hint(tasks.isEmpty() ? "未检测到占用" : tasks.join('\n'));
+    });
+    Card screen(display, "分辨率和刷新率");
+    render.emplace_back([this, screen](const auto&) {
+      auto* out = this->screen();
+      if (!out) return;
+      auto size = out->size() * out->devicePixelRatio();
+      screen.hint(QString("%1 × %2   ·   %3 Hz   ·   %4%")
+                      .arg(size.width())
+                      .arg(size.height())
+                      .arg(qRound(out->refreshRate()))
+                      .arg(qRound(out->devicePixelRatio() * 100)));
+    });
+    auto* kcm = screen.add(new QPushButton("显示设置"));
+    auto kcmshell = QStandardPaths::findExecutable("kcmshell6");
+    kcm->setEnabled(!kcmshell.isEmpty());
+    connect(kcm, &QPushButton::clicked, this, [this, kcmshell] {
+      if (!QProcess::startDetached(kcmshell, {"kcm_kscreen"}))
+        showMessage("无法打开 KDE 显示设置", true);
+    });
+    hw(display, "屏幕响应时间加速", HardwareSwitch::Overdrive, &HardwareSwitchesState::overdrive);
+    hw(other, "触摸板", HardwareSwitch::Touchpad, &HardwareSwitchesState::touchpad);
+    hw(other, "Fn 锁定", HardwareSwitch::FnLock, &HardwareSwitchesState::fn_lock);
+    hw(other, "摄像头供电", HardwareSwitch::CameraPower, &HardwareSwitchesState::camera_power);
+    toggle(
+        other, "电源按钮指示灯",
+        [](auto& s) -> std::optional<bool> {
+          if (!s.power_led.available) return {};
+          return s.power_led.brightness > 0;
+        },
+        [](auto& c, bool on) {
+          return c.set_power_led(on ? c.get_snapshot().power_led.max_brightness : 0);
+        });
   }
 
-  if (gtk_init_check(&argc, &argv)) {
-    build_ui(app.get());
-    if (!app->window || !app->btn_quiet || !app->btn_extreme || !app->power_limits_box ||
-        !app->sw_conservation || !app->kbd_scale || !app->auto_enabled_switch) {
-      std::cerr << "GUI self-test failed widget creation\n";
-      return 1;
+  void battery(QVBoxLayout* v) {
+    Card meter(v, "电池状态");
+    auto* bar = meter.add(new QProgressBar);
+    bar->setTextVisible(false);
+    bar->setFixedSize(150, 7);
+    v->addWidget(label("充电设置", "group"));
+    Card thresholds(v, "充电阈值");
+    auto *start = thresholds.add(spin(0, 99, 0)), *end = thresholds.add(spin(1, 100, 100));
+    start->setSuffix("%");
+    end->setSuffix("%");
+    start->setAccessibleName("开始充电");
+    end->setAccessibleName("停止充电");
+    auto* apply = thresholds.add(new QPushButton("应用"));
+    connect(apply, &QPushButton::clicked, this, [=, this] {
+      int a = start->value(), b = end->value();
+      if (a >= b) {
+        showMessage("起始值应小于停止充电的阈值", true);
+        return;
+      }
+      updateData([a, b](auto& c) { return c.set_charge_thresholds(a, b); });
+    });
+    v->addWidget(label("电池信息", "group"));
+    Card health(v, "电池健康度"), stats(v, "实时读数"), charge(v, "充电方式");
+    render.emplace_back([=, initialized = false](const SystemSnapshot& s) mutable {
+      const auto& b = s.battery;
+      bar->setVisible(b.capacity_pct >= 0);
+      bar->setValue(b.capacity_pct);
+      QStringList parts;
+      if (b.capacity_pct >= 0) parts << QString::number(b.capacity_pct) + "%";
+      if (b.present) parts << str(b.name) << str(b.status);
+      meter.hint(b.present ? parts.join("   ·   ") : "未检测到电池");
+      const bool valid = b.charge_start_threshold && b.charge_end_threshold;
+      thresholds.box->setEnabled(valid);
+      if (valid && !initialized) {
+        start->setValue(*b.charge_start_threshold);
+        end->setValue(*b.charge_end_threshold);
+        initialized = true;
+      }
+      thresholds.hint(valid ? QString("当前从 %1% 充至 %2%")
+                                  .arg(*b.charge_start_threshold)
+                                  .arg(*b.charge_end_threshold)
+                            : "未检测到阈值接口");
+      QStringList metrics, history;
+      if (b.cycle_count >= 0) history << QString("循环 %1 次").arg(b.cycle_count);
+      if (b.health_pct >= 0) history << QString::number(b.health_pct, 'f', 1) + "%";
+      if (b.voltage_volts > 0) metrics << QString::number(b.voltage_volts, 'f', 2) + " V";
+      if (b.present) metrics << QString::number(b.power_watts, 'f', 1) + " W";
+      if (b.has_temp) metrics << QString::number(b.temp_celsius, 'f', 1) + " °C";
+      health.hint(history.isEmpty() ? "无数据" : history.join("   ·   "));
+      stats.hint(metrics.isEmpty() ? "无数据" : metrics.join("   ·   "));
+      charge.hint(b.charge_type ? str(*b.charge_type) : "无数据");
+    });
+  }
+
+  void keyboard(QVBoxLayout* v) {
+    Card preset(v, "键盘背光");
+    for (auto [text, value] : std::initializer_list<std::pair<const char*, KbdPreset>>{
+             {"关闭", KbdPreset::Off}, {"低", KbdPreset::Low}, {"高", KbdPreset::High}}) {
+      auto* b = preset.add(new QPushButton(text));
+      connect(b, &QPushButton::clicked, this,
+              [this, value] { updateData([value](auto& c) { return c.set_kbd_preset(value); }); });
     }
-    while (gtk_events_pending()) {
-      gtk_main_iteration();
+    Card level(v, "亮度");
+    auto* slider = level.add(new QSlider(Qt::Horizontal));
+    slider->setMinimumWidth(160);
+    auto* apply = level.add(new QPushButton("应用"));
+    connect(apply, &QPushButton::clicked, this, [this, slider] {
+      updateData([n = slider->value()](auto& c) { return c.set_kbd_brightness(n); });
+    });
+    v->addWidget(label("四区 RGB", "group"));
+    Card rgb(v, "分区颜色");
+    std::array<QPushButton*, 4> colors{};
+    auto paint = [](auto* b, QColor color) {
+      b->setProperty("zone", color);
+      b->setStyleSheet(QString("background:%1;color:%2")
+                           .arg(color.name(), color.lightness() < 130 ? "white" : "black"));
+    };
+    for (int i = 0; i < 4; i++) {
+      auto* b = colors[i] = rgb.add(new QPushButton(QString::number(i + 1)));
+      b->setAccessibleName(QString("第 %1 区").arg(i + 1));
+      connect(b, &QPushButton::clicked, this, [=, this] {
+        auto color = QColorDialog::getColor(b->property("zone").value<QColor>(), this, "选择颜色");
+        if (color.isValid()) paint(b, color);
+      });
     }
-    gtk_widget_destroy(app->window);
-    std::cout << "legion-toolkit GUI self-test passed (GTK3 display active)\n";
-  } else {
-    std::cout << "legion-toolkit GUI self-test passed (headless mode; no X11/Wayland display)\n";
+    auto* save = rgb.add(new QPushButton("应用"));
+    connect(save, &QPushButton::clicked, this, [this, colors] {
+      std::array<RgbColor, 4> zones{};
+      for (int i = 0; i < 4; i++) {
+        QColor color = colors[i]->property("zone").value<QColor>();
+        zones[i] = {uint8_t(color.red()), uint8_t(color.green()), uint8_t(color.blue())};
+      }
+      updateData([zones](auto& c) { return c.set_kbd_rgb_zones(zones); });
+    });
+    render.emplace_back([=, ready = false, loaded = false](const SystemSnapshot& s) mutable {
+      const auto& k = s.keyboard;
+      preset.box->setEnabled(k.available);
+      preset.hint(k.available ? str(k.device_name) : "未发现键盘背光设备");
+      level.box->setEnabled(k.available);
+      if (k.available) {
+        level.hint(QString("当前 %1 / %2").arg(k.brightness).arg(k.max_brightness));
+        slider->setRange(0, k.max_brightness);
+        if (!ready) {
+          slider->setValue(k.brightness);
+          ready = true;
+        }
+      }
+      rgb.box->setEnabled(k.supports_rgb_zones);
+      rgb.hint(k.supports_rgb_zones ? "选择分区以更改颜色" : "未发现四区背光接口");
+      if (!loaded && k.supports_rgb_zones) {
+        for (int i = 0; i < 4; i++) {
+          auto z = k.zones[i];
+          paint(colors[i], QColor(z.r, z.g, z.b));
+        }
+        loaded = true;
+      }
+    });
   }
-  return 0;
-}
 
+  void cooling(QVBoxLayout* v) {
+    Card temps(v, "温度传感器"), fans(v, "风扇转速");
+    render.emplace_back([=](const SystemSnapshot& s) {
+      QStringList t, f;
+      for (const auto& a : s.thermals.temps)
+        t << str(a.hwmon_name + "  " + a.label) + "    " + QString::number(a.celsius, 'f', 1) + " °C";
+      for (const auto& a : s.thermals.fans) {
+        auto text = str(a.hwmon_name + "  " + a.label) + "    " + QString::number(a.rpm) + " RPM";
+        if (a.target_rpm) text += QString("    目标 %1 RPM").arg(*a.target_rpm);
+        f << text;
+      }
+      temps.hint(t.isEmpty() ? "暂无读数" : t.join('\n'));
+      fans.hint(f.isEmpty() ? "暂无读数" : f.join('\n'));
+    });
+    v->addWidget(label("自定义风扇曲线", "group"));
+    for (int i = 1; i <= 2; i++) {
+      Card fan(v, QString("风扇 %1").arg(i));
+      auto* line = fan.add(new QLineEdit);
+      line->setMinimumWidth(240);
+      line->setPlaceholderText("温度:数值,温度:数值");
+      auto* apply = fan.add(new QPushButton("应用"));
+      connect(apply, &QPushButton::clicked, this, [this, i, line] {
+        auto cmd = parse_and_validate_ipc_request("SET_FAN_CURVE " + std::to_string(i) + " " +
+                                                  line->text().trimmed().toStdString());
+        if (!cmd) {
+          showMessage(str(cmd.error()), true);
+          return;
+        }
+        updateData([i, pts = cmd->fan_curve](auto& c) { return c.set_fan_curve(i, pts); });
+      });
+      render.emplace_back([=](const SystemSnapshot& s) {
+        const auto& th = s.thermals;
+        fan.box->setEnabled(th.supports_custom_curve);
+        QStringList points;
+        for (const auto& pt : i == 1 ? th.fan1_curve : th.fan2_curve)
+          points << QString("%1:%2").arg(pt.temp_c).arg(pt.rpm_or_pct);
+        if (!line->isModified() && !line->hasFocus()) line->setText(points.join(','));
+        fan.hint(th.supports_custom_curve ? "按温度升序输入，数值单位取决于驱动"
+                                          : "未发现曲线控制接口");
+      });
+    }
+    v->addWidget(label("自定义功耗限制", "group"));
+    auto* empty = label("未检测到可调功耗接口", "sub");
+    v->addWidget(empty);
+    auto* limits = column();
+    v->addLayout(limits);
+    render.emplace_back([this, limits, empty,
+                         rows = QMap<QString, QSpinBox*>{}](const SystemSnapshot& s) mutable {
+      empty->setVisible(s.power_limits.empty());
+      for (auto it = rows.begin(); it != rows.end(); ++it)
+        it.value()->parentWidget()->setVisible(
+            std::ranges::any_of(s.power_limits, [&](auto& a) { return str(a.name) == it.key(); }));
+      for (const auto& a : s.power_limits) {
+        auto key = str(a.name);
+        if (!rows.contains(key)) {
+          Card card(limits, str(a.display_name), key);
+          auto* val = rows[key] = card.add(spin(a.min_value, a.max_value, a.current_value));
+          val->setSingleStep(std::max(a.scalar_increment, 1));
+          auto* save = card.add(new QPushButton("应用"));
+          connect(save, &QPushButton::clicked, this, [this, val, key] {
+            updateData([n = val->value(), id = key.toStdString()](auto& c) {
+              return c.set_power_limit(id, n);
+            });
+          });
+        }
+        auto* val = rows[key];
+        val->parentWidget()->show();
+        val->setToolTip(
+            QString("当前 %1   ·   范围 %2–%3").arg(a.current_value).arg(a.min_value).arg(a.max_value));
+      }
+    });
+  }
+
+  void automation(QVBoxLayout* v) {
+    auto cfg = load_automation_config();
+    Card master(v, "自动切换配置", "由系统服务在电源状态发生变化时执行");
+    autoEnabled = master.add(new Toggle("自动切换配置"));
+    autoEnabled->setChecked(cfg.enabled);
+    auto* interval = Card(v, "检测间隔").add(spin(250, 60000, cfg.poll_interval_ms));
+    interval->setSuffix(" ms");
+    interval->setSingleStep(250);
+    auto rule = [v](QString title, const AutomationProfile& a) {
+      v->addWidget(label(title, "group"));
+      auto* mode = Card(v, "性能模式").add(new QComboBox);
+      mode->addItem("保持不变", -1);
+      addModes(mode);
+      if (a.power_mode) mode->setCurrentIndex(mode->findData(int(*a.power_mode)));
+      auto* light = Card(v, "键盘亮度").add(spin(-1, 255, a.kbd_brightness.value_or(-1)));
+      light->setSpecialValueText("保持不变");
+      auto choice = [v](const QString& name, std::optional<bool> b) {
+        auto* combo = Card(v, name).add(new QComboBox);
+        combo->addItems({"保持不变", "关闭", "开启"});
+        combo->setCurrentIndex(b ? 1 + int(*b) : 0);
+        return combo;
+      };
+      auto *over = choice("屏幕响应时间加速", a.overdrive),
+           *cons = choice("电池养护模式", a.conservation_mode);
+      return [=] {
+        AutomationProfile out;
+        if (mode->currentData().toInt() >= 0) out.power_mode = Mode(mode->currentData().toInt());
+        if (light->value() >= 0) out.kbd_brightness = light->value();
+        if (over->currentIndex()) out.overdrive = over->currentIndex() == 2;
+        if (cons->currentIndex()) out.conservation_mode = cons->currentIndex() == 2;
+        return out;
+      };
+    };
+    auto ac = rule("接通电源", cfg.on_ac), dc = rule("使用电池", cfg.on_battery);
+    auto* save = new QPushButton("保存并应用");
+    save->setObjectName("primary");
+    v->addWidget(save, 0, Qt::AlignRight);
+    connect(save, &QPushButton::clicked, this, [=, this] {
+      AutomationConfig next;
+      next.enabled = autoEnabled->isChecked();
+      next.poll_interval_ms = interval->value();
+      next.on_ac = ac();
+      next.on_battery = dc();
+      updateData([next](auto& c) { return c.set_automation(next); });
+    });
+  }
+
+  void preferences(QVBoxLayout* v) {
+    themeToggle = Card(v, "深色主题").add(new Toggle("深色主题"));
+    themeToggle->setChecked(dark);
+    connect(themeToggle, &Toggle::clicked, this, [this](bool on) {
+      dark = on;
+      applyTheme();
+      if (!test) settings.setValue("dark", dark);
+    });
+    auto* minimize =
+        Card(v, "关闭时最小化到系统托盘", "仅在桌面托盘可用时生效").add(new Toggle("最小化到托盘"));
+    minimize->setChecked(settings.value("tray", true).toBool());
+    connect(minimize, &Toggle::clicked, this, [this](bool value) { settings.setValue("tray", value); });
+    auto* login = Card(v, "登录时启动", "使用 KDE 会话的自动启动目录").add(new Toggle("登录时启动"));
+    auto path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) +
+                "/autostart/lenovo-legion-toolkit.desktop";
+    login->setChecked(QFile::exists(path));
+    connect(login, &Toggle::clicked, this, [this, path, login](bool value) {
+      bool ok;
+      if (value) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QSaveFile f(path);
+        QByteArray entry =
+            "[Desktop Entry]\nType=Application\nName=Lenovo Legion "
+            "Toolkit\nExec=/usr/bin/legion-toolkit --tray\nIcon=lenovo-legion-toolkit\n";
+        ok = f.open(QIODevice::WriteOnly) && f.write(entry) == entry.size() && f.commit();
+      } else
+        ok = QFile::remove(path);
+      if (!ok) {
+        login->setChecked(!value);
+        showMessage("无法更新自动启动文件", true);
+      }
+    });
+    auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
+    rate->setSuffix(" s");
+    poll.setInterval(rate->value() * 1000);
+    connect(rate, &QSpinBox::valueChanged, this, [this](int n) {
+      poll.setInterval(n * 1000);
+      settings.setValue("seconds", n);
+    });
+  }
+
+  void runTest() {
+    bool ok = pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
+              parse_automation_ini(serialize_automation_ini(load_automation_config())).has_value();
+    for (int i = 0; i < pages->count(); i++) {
+      nav->button(i)->click();
+      ok &= pages->currentIndex() == i && heading->text() == nav->button(i)->text();
+    }
+    auto previous = autoEnabled->isChecked();
+    nav->button(4)->click();
+    autoEnabled->click();
+    ok &= autoEnabled->isChecked() != previous;
+    autoEnabled->click();
+    nav->button(7)->click();
+    themeToggle->click();
+    ok &= dark == themeToggle->isChecked();
+    themeToggle->click();
+    nav->button(0)->click();
+    QTimer::singleShot(100, this, [this, ok] {
+      auto path = qEnvironmentVariable("LLT_SCREENSHOT");
+      bool passed = ok && (path.isEmpty() || grab().save(path));
+      auto platform = QGuiApplication::platformName();
+      std::cout << "legion-toolkit GUI self-test " << (passed ? "passed" : "failed") << " (Qt "
+                << qVersion() << ", " << platform.toStdString()
+                << (platform == "offscreen" ? ", headless mode" : "") << ", 9 pages)\n";
+      qApp->exit(passed ? 0 : 1);
+    });
+  }
+
+ public:
+  explicit Window(bool selfTest) : test(selfTest), dark(settings.value("dark", true).toBool()) {
+    setWindowTitle("Lenovo Legion Toolkit");
+    setMinimumSize(650, 600);
+    resize(QSize(1250, 780).boundedTo(screen()->availableGeometry().size() - QSize(32, 64)));
+    auto* root = new QHBoxLayout(this);
+    root->setContentsMargins(8, 10, 12, 12);
+    root->setSpacing(12);
+    auto* rail = column(nullptr, 4);
+    root->addLayout(rail);
+    auto* panel = new QFrame;
+    panel->setObjectName("panel");
+    root->addWidget(panel, 1);
+    auto* body = column(panel, 8);
+    body->setContentsMargins(24, 16, 12, 8);
+    auto* top = new QHBoxLayout;
+    body->addLayout(top);
+    top->addWidget(heading);
+    top->addStretch();
+    top->addWidget(status);
+    auto* refresh = new QPushButton("刷新");
+    top->addWidget(refresh);
+    connect(refresh, &QPushButton::clicked, this, [this] { updateData(); });
+    body->addWidget(pages, 1);
+    body->addWidget(feedback);
+    feedback->setWordWrap(true);
+    feedback->hide();
+    clearMessage.setSingleShot(true);
+    connect(&clearMessage, &QTimer::timeout, feedback, &QWidget::hide);
+    dashboard(page("主页", rail));
+    battery(page("电池", rail));
+    keyboard(page("键盘背光", rail));
+    cooling(page("散热", rail));
+    automation(page("自动化", rail));
+    addMacros(page("宏", rail));
+    addUpdates(page("驱动与更新", rail));
+    rail->addStretch();
+    preferences(page("设置", rail));
+    auto* about = page("关于", rail);
+    Card(about, "Lenovo Legion Toolkit",
+         QString("Linux %1   ·   Qt %2   ·   %3")
+             .arg(LLT_VERSION)
+             .arg(qVersion())
+             .arg(QGuiApplication::platformName()));
+    llt_machine_info machine{};
+    llt_read_machine(&machine);
+    Card(about, "设备型号", QString::fromUtf8(machine.model));
+    Card(about, "BIOS", QString::fromUtf8(machine.bios));
+    Card(about, "内核", QString::fromUtf8(machine.kernel));
+    Card(about, "许可证", "GNU GPL v3.0 or later");
+    applyTheme();
+    nav->button(0)->click();
+    pages->setEnabled(false);
+    menu->setEnabled(false);
+    auto icon = QIcon::fromTheme("lenovo-legion-toolkit",
+                                 QIcon("/usr/share/pixmaps/lenovo-legion-toolkit.png"));
+    if (icon.isNull()) icon = symbol(0, QColor("#76caff"));
+    setWindowIcon(icon);
+    tray->setIcon(icon);
+    menu->addSeparator();
+    menu->addAction("打开主窗口", this, &Window::restore);
+    menu->addAction("退出", qApp, &QApplication::quit);
+    tray->setContextMenu(menu);
+    connect(tray, &QSystemTrayIcon::activated, this, [this](auto reason) {
+      if (reason == QSystemTrayIcon::Trigger) restore();
+    });
+    connect(&watcher, &QFutureWatcher<Update>::finished, this, [this] { finishUpdate(); });
+    connect(&poll, &QTimer::timeout, this, [this] { updateData(); });
+    if (!test) {
+      tray->show();
+      poll.start();
+    }
+    updateData();
+  }
+};
 }  // namespace
 
-int main(int argc, char* argv[]) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
+int main(int argc, char** argv) {
+  bool test = false, background = false;
+  for (int i = 1; i < argc; i++) {
+    std::string_view arg(argv[i]);
     if (arg == "--version" || arg == "-v") {
-      std::cout << "legion-toolkit " << LLT_VERSION << " (C++26 GTK3)\n";
+      std::cout << "legion-toolkit " << LLT_VERSION << " (C++26 Qt " << qVersion() << ")\n";
       return 0;
     }
-    if (arg == "--self-test") {
-      return run_self_test(argc, argv);
+    if (arg == "--help" || arg == "-h") {
+      std::cout << "legion-toolkit [--tray | --self-test | --version]\n";
+      return 0;
     }
+    if (arg == "--self-test") test = true;
+    if (arg == "--tray") background = true;
   }
-
-  gtk_init(&argc, &argv);
-  auto app = std::make_unique<AppState>();
-  build_ui(app.get());
-  g_signal_connect(app->window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
-  app->refresh_timer_id = g_timeout_add(2000, on_periodic_refresh, app.get());
-  gtk_widget_show_all(app->window);
-  gtk_main();
-  if (app->refresh_timer_id != 0) {
-    g_source_remove(app->refresh_timer_id);
-  }
-  return 0;
+  if (test && qEnvironmentVariableIsEmpty("DISPLAY") &&
+      qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+  QApplication app(argc, argv);
+  app.setOrganizationName("LenovoLegionToolkit");
+  app.setApplicationName("legion-toolkit");
+  app.setDesktopFileName("lenovo-legion-toolkit");
+  app.setStyle("Fusion");
+  Window window(test);
+  if (test || !background || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
+  return app.exec();
 }

@@ -1,4 +1,5 @@
 #include "llt/config.hpp"
+#include "llt/controller.hpp"
 #include "llt/ipc.hpp"
 #include "test_helpers.hpp"
 
@@ -78,20 +79,13 @@ int main() {
 
   const fs::path sock_path = env.root / "llt.sock";
   const fs::path cfg_path = env.root / "auto.ini";
+  ::setenv("LLT_SYSTEM_CONFIG", (env.root / "system/config.ini").c_str(), 1);
 
   llt::AutomationConfig cfg;
   cfg.enabled = true;
   cfg.poll_interval_ms = 250;
   cfg.on_ac.power_mode = llt::PowerMode::Performance;
   cfg.on_ac.kbd_brightness = 2;
-  // conservation_mode is on ideapad_acpi, while rapid/overdrive works; remove conservation_mode temporarily
-  //? No, keep overdrive=true and remove overdrive? Earlier test checks SET_SWITCH overdrive on!
-  // Instead test failure logging by setting conservation_mode on battery after removing conservation_mode,
-  // or keep on_ac clean and verify [automation:on_ac] applied logs! Let's verify both applied AND skipped:
-  // Put camera_power or remove conservation_mode? Wait: we test SET_CONSERVATION on in line 77!
-  // Let's test automation post-success logging on on_ac (applied) and check skipped in a second quick run or via on_battery conservation_mode?
-  // Wait: if we test SET_CONSERVATION on in line 77, we can't delete conservation_mode before line 77.
-  // So let's keep conservation_mode intact for the main daemon run, verify applied logs, AND run a quick second daemon instance without conservation_mode to verify skipped-only logging!
   cfg.on_battery.power_mode = llt::PowerMode::Quiet;
   cfg.on_battery.kbd_brightness = 0;
   LLT_CHECK(llt::save_automation_config(cfg, cfg_path).has_value());
@@ -186,6 +180,30 @@ int main() {
   LLT_CHECK(switched_to_quiet);
   LLT_CHECK(llt_test::read_text(env.sysfs / "class/leds/rgb:kbd_backlight/brightness") == "0");
 
+  // The desktop user and root service have different home directories.
+  // Saving must transfer the rules, replace old actions, and run on battery
+  // immediately without waiting for another plug event.
+  llt::LegionController controller(llt::SysfsBackend(env.sysfs, env.procfs), client);
+  llt::AutomationConfig replacement;
+  replacement.enabled = true;
+  replacement.poll_interval_ms = 250;
+  replacement.on_battery.power_mode = llt::PowerMode::Balanced;
+  replacement.on_battery.overdrive = false;
+  LLT_CHECK(controller.set_automation(replacement).has_value());
+  const auto managed = llt::load_automation_config();
+  LLT_CHECK(managed.loaded_from == (env.root / "system/automation.ini").string());
+  LLT_CHECK(managed.on_battery.power_mode == llt::PowerMode::Balanced);
+  LLT_CHECK(!managed.on_ac.power_mode.has_value());
+  LLT_CHECK(managed.on_battery.overdrive == false);
+  LLT_CHECK(client.is_daemon_reachable());
+  LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "balanced");
+  LLT_CHECK(llt_test::read_text(env.sysfs / "devices/platform/legion_laptop/overdrive") == "0");
+  replacement.on_ac.kbd_brightness = 300;
+  LLT_CHECK(!controller.set_automation(replacement).has_value());
+  LLT_CHECK(!llt::load_automation_config().on_ac.kbd_brightness);
+  LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_AUTOMATION on 249 - - - - - - - -"));
+  LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_AUTOMATION on 500 turbo - - - - - - -"));
+
   ::kill(pid, SIGTERM);
   int status = 0;
   ::waitpid(pid, &status, 0);
@@ -200,6 +218,7 @@ int main() {
 
   // Verify post-success logging does NOT log "applied" when a sysfs write fails
   fs::remove(env.sysfs / "devices/platform/legion_laptop/overdrive");
+  fs::remove(llt::automation_config_path());
   cfg.on_ac.overdrive = true;
   LLT_CHECK(llt::save_automation_config(cfg, cfg_path).has_value());
   llt_test::write_text(env.sysfs / "class/power_supply/AC/online", "1\n");
@@ -252,10 +271,17 @@ int main() {
     LLT_CHECK(aclient.send_raw("POWER")->find("\"ok\":true") != std::string::npos);
     // Mutating commands from unauthorized UID must be rejected without modifying sysfs
     const std::string before_pl1 = llt_test::read_text(fw_attr / "current_value");
+    // SO_PEERCRED sees the connecting effective UID. Even when CTest is
+    // launched by root, exercise denial with a real unprivileged peer.
+    const bool as_root = ::geteuid() == 0;
+    if (as_root) {
+      fs::permissions(env.root, fs::perms::others_exec, fs::perm_options::add);
+      LLT_CHECK(::seteuid(65534) == 0);
+    }
     const auto deny_pl = aclient.send_raw("SET_POWER_LIMIT ppt_pl1_spl 130");
     LLT_CHECK(deny_pl.has_value() && deny_pl->find("\"ok\":false") != std::string::npos);
     LLT_CHECK(deny_pl->find("permission denied") != std::string::npos);
-    LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == before_pl1);
+
 
     const auto deny_mode = aclient.send_raw("SET_MODE extreme");
     LLT_CHECK(deny_mode.has_value() && deny_mode->find("\"ok\":false") != std::string::npos);
@@ -263,6 +289,11 @@ int main() {
     const auto deny_thresh = aclient.send_raw("SET_CHARGE_THRESHOLD 50 70");
     LLT_CHECK(deny_thresh.has_value() && deny_thresh->find("\"ok\":false") != std::string::npos);
 
+    const auto deny_auto = aclient.send_raw("SET_AUTOMATION on 500 quiet - - - - - - -");
+    LLT_CHECK(deny_auto && deny_auto->find("permission denied") != std::string::npos);
+    if (as_root) LLT_CHECK(::seteuid(0) == 0);
+    LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == before_pl1);
+    LLT_CHECK(!fs::exists(llt::automation_config_path()));
     ::kill(apid, SIGTERM);
     ::waitpid(apid, &status, 0);
   }

@@ -7,6 +7,12 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <thread>
+#include <unistd.h>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -269,16 +275,34 @@ std::expected<void, std::string> SysfsBackend::write_sysfs_file(const fs::path& 
   if (!is_under_root(path, sysfs_root_)) {
     return std::unexpected("write path outside allowed sysfs root: " + path.string());
   }
-  std::ofstream ofs(path, std::ios::out | std::ios::trunc);
-  if (!ofs.is_open()) {
-    return std::unexpected("failed to open for writing: " + path.string());
+  // Never create a missing node. sysfs consumes the entire value in a
+  // single write, and accepting a write does not imply the EC applied it.
+  const std::string payload = std::string(value) + '\n';
+  const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    const int err = errno;
+    return std::unexpected(std::format("cannot open {}: {}", path.string(), std::strerror(err)));
   }
-  ofs << value << '\n';
-  ofs.flush();
-  if (!ofs.good()) {
-    return std::unexpected("write failed: " + path.string());
+  const auto count = ::write(fd, payload.data(), payload.size());
+  const int err = errno;
+  ::close(fd);
+  if (count != static_cast<ssize_t>(payload.size())) {
+    return std::unexpected(std::format("cannot write {}: {}", path.string(),
+                                       count < 0 ? std::strerror(err) : "short write"));
   }
-  return {};
+  const auto requested = split_ws(value);
+  std::string actual;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto readback = read_sysfs_file(path);
+    if (!readback) return std::unexpected("cannot verify write: " + readback.error());
+    actual = *readback;
+    if (path.filename() == "charge_types") {
+      actual = parse_charge_types(actual).active.value_or("");
+    }
+    if (split_ws(actual) == requested) return {};
+  }
+  return std::unexpected(std::format("{}: expected '{}', read back '{}'", path.string(), value, actual));
 }
 
 std::optional<fs::path> SysfsBackend::find_ideapad_attr(std::string_view attr) const {
@@ -486,6 +510,9 @@ std::expected<void, std::string> SysfsBackend::set_power_mode(PowerMode mode) co
     } else if (mode == PowerMode::Extreme && !has_choice("extreme") && has_choice("max-power")) {
       target = "max-power";
     }
+    if (!has_choice(target)) {
+      return std::unexpected("unsupported ACPI platform profile: " + target);
+    }
     return write_sysfs_file(acpi_profile, target);
   }
 
@@ -508,10 +535,11 @@ std::expected<void, std::string> SysfsBackend::set_power_mode(PowerMode mode) co
         code = "1";
         break;
       case PowerMode::Performance:
-      case PowerMode::Custom:
-      case PowerMode::Extreme:
         code = "4";
         break;
+      case PowerMode::Custom:
+      case PowerMode::Extreme:
+        return std::unexpected("requested mode unavailable on ideapad fan_mode");
       case PowerMode::Unknown:
         break;
     }
@@ -523,19 +551,23 @@ std::expected<void, std::string> SysfsBackend::set_power_mode(PowerMode mode) co
 
 std::optional<bool> SysfsBackend::read_ac_online() const {
   const fs::path ps_dir = sysfs_root_ / "class/power_supply";
+  // A connected USB-C charger can coexist with an offline barrel jack.
+  // Ignore device-scoped supplies such as a mouse connected over USB.
+  bool known = false;
   for (const auto& entry : sorted_entries(ps_dir)) {
-    const std::string name = entry.filename().string();
-    const bool name_match = name.starts_with("AC") || name.starts_with("ADP") || name == "ACAD";
-    const auto type_val = read_sysfs_file(entry / "type");
-    const bool type_match = type_val && to_lower_copy(*type_val) == "mains";
-    if (name_match || type_match) {
-      if (const auto online = read_sysfs_file(entry / "online")) {
-        if (const auto num = parse_ll(*online)) {
-          return *num != 0;
-        }
+    const auto name = entry.filename().string();
+    const auto type = to_lower_copy(read_sysfs_file(entry / "type").value_or(""));
+    if (type != "mains" && type != "usb" && !type.starts_with("usb_") &&
+        !name.starts_with("AC") && !name.starts_with("ADP")) continue;
+    if (to_lower_copy(read_sysfs_file(entry / "scope").value_or("")) == "device") continue;
+    if (const auto online = read_sysfs_file(entry / "online")) {
+      if (const auto num = parse_ll(*online); num && *num >= 0) {
+        if (*num > 0) return true;
+        known = true;
       }
     }
   }
+  if (known) return false;
   return std::nullopt;
 }
 
@@ -663,7 +695,8 @@ BatteryTelemetry SysfsBackend::read_battery() const {
     }
   }
 
-  if (!bat.rapid_charge.has_value() && parsed_ct && parsed_ct->active.has_value()) {
+  if (!bat.rapid_charge.has_value() && parsed_ct && parsed_ct->active.has_value() &&
+      find_charge_type_token(*parsed_ct, "fast")) {
     const auto active_lower = to_lower_copy(*parsed_ct->active);
     if (active_lower == "fast") {
       bat.rapid_charge = true;
@@ -691,8 +724,9 @@ std::expected<void, std::string> SysfsBackend::set_conservation_mode(bool enable
       const auto long_life = find_charge_type_token(ct, "long_life");
       const auto standard = find_charge_type_token(ct, "standard");
       if (long_life.has_value()) {
-        const std::string target = enabled ? *long_life : standard.value_or("Standard");
-        return write_sysfs_file(ct_path, target);
+        if (!enabled && ct.active && ct.active != long_life) return {};
+        if (!enabled && !standard) return std::unexpected("Standard charge mode unavailable");
+        return write_sysfs_file(ct_path, enabled ? *long_life : *standard);
       }
     }
     const fs::path thresh = *bat / "charge_control_end_threshold";
@@ -717,11 +751,13 @@ std::expected<void, std::string> SysfsBackend::set_rapid_charge(bool enabled) co
     if (fs::exists(ct_path, ec)) {
       if (const auto ct_raw = read_sysfs_file(ct_path)) {
         const auto ct = parse_charge_types(*ct_raw);
-        const auto fast = find_charge_type_token(ct, "fast").value_or("Fast");
-        const auto standard = find_charge_type_token(ct, "standard").value_or("Standard");
-        return write_sysfs_file(ct_path, enabled ? fast : standard);
+        const auto fast = find_charge_type_token(ct, "fast");
+        const auto standard = find_charge_type_token(ct, "standard");
+        if (!enabled && ct.active && ct.active != fast) return {};
+        const auto target = enabled ? fast : standard;
+        if (!target) return std::unexpected("requested charge type unavailable");
+        return write_sysfs_file(ct_path, *target);
       }
-      return write_sysfs_file(ct_path, enabled ? "Fast" : "Standard");
     }
   }
   return std::unexpected("rapid_charge sysfs node not found");
@@ -1000,35 +1036,35 @@ KbdBacklightState SysfsBackend::read_keyboard() const {
     state.max_brightness = static_cast<int>(parse_ll(*mb).value_or(2));
   }
 
-  bool found_zone = false;
+  std::size_t found_zones = 0;
   for (std::size_t i = 0; i < 4; ++i) {
     for (const std::string& attr : {std::format("zone{}_rgb", i), std::format("kbd_backlight_zone{}", i)}) {
       if (const auto content = read_sysfs_file(*led_dir / attr)) {
         if (const auto color = parse_rgb_triplet_or_hex(*content)) {
           state.zones[i] = *color;
-          found_zone = true;
+          ++found_zones;
           break;
         }
       }
     }
   }
-  if (!found_zone) {
+  if (found_zones != 4) {
     if (const auto mi = read_sysfs_file(*led_dir / "multi_intensity")) {
       const auto toks = split_ws(*mi);
-      if (toks.size() >= 3) {
+      if (toks.size() == 12) {
         for (std::size_t z = 0; z < 4; ++z) {
-          const std::size_t base = (toks.size() >= 12) ? (z * 3) : 0;
+          const std::size_t base = z * 3;
           state.zones[z] = RgbColor{
               static_cast<std::uint8_t>(std::clamp(parse_ll(toks[base]).value_or(0), 0LL, 255LL)),
               static_cast<std::uint8_t>(std::clamp(parse_ll(toks[base + 1]).value_or(0), 0LL, 255LL)),
               static_cast<std::uint8_t>(std::clamp(parse_ll(toks[base + 2]).value_or(0), 0LL, 255LL)),
           };
         }
-        found_zone = true;
+        found_zones = 4;
       }
     }
   }
-  state.supports_rgb_zones = found_zone;
+  state.supports_rgb_zones = found_zones == 4;
   return state;
 }
 
@@ -1083,28 +1119,26 @@ std::expected<void, std::string> SysfsBackend::set_kbd_rgb_zones(
     return std::unexpected("keyboard backlight sysfs LED not found");
   }
   std::error_code ec;
-  bool wrote_any = false;
-  for (std::size_t i = 0; i < 4; ++i) {
-    for (const std::string& attr : {std::format("zone{}_rgb", i), std::format("kbd_backlight_zone{}", i)}) {
-      const fs::path zp = *led_dir / attr;
-      if (fs::exists(zp, ec)) {
-        const auto res = write_sysfs_file(
-            zp, std::format("{} {} {}", zones[i].r, zones[i].g, zones[i].b));
-        if (!res) {
-          return res;
-        }
-        wrote_any = true;
+  std::array<fs::path, 4> paths;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    for (const auto& attr : {std::format("zone{}_rgb", i), std::format("kbd_backlight_zone{}", i)}) {
+      if (fs::exists(*led_dir / attr, ec)) {
+        paths[i] = *led_dir / attr;
         break;
       }
     }
   }
-  if (wrote_any) {
+  if (std::ranges::all_of(paths, [](const auto& p) { return !p.empty(); })) {
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+      const auto& c = zones[i];
+      if (auto r = write_sysfs_file(paths[i], std::format("{} {} {}", c.r, c.g, c.b)); !r) return r;
+    }
     return {};
   }
   const fs::path mi = *led_dir / "multi_intensity";
   if (fs::exists(mi, ec)) {
     const auto cur = read_sysfs_file(mi).value_or("");
-    if (split_ws(cur).size() >= 12) {
+    if (split_ws(cur).size() == 12) {
       std::string payload;
       for (std::size_t i = 0; i < 4; ++i) {
         if (i > 0) {
@@ -1114,7 +1148,7 @@ std::expected<void, std::string> SysfsBackend::set_kbd_rgb_zones(
       }
       return write_sysfs_file(mi, payload);
     }
-    return write_sysfs_file(mi, std::format("{} {} {}", zones[0].r, zones[0].g, zones[0].b));
+    return std::unexpected("keyboard does not expose four independent RGB zones");
   }
   return std::unexpected("keyboard RGB zones sysfs interface not found");
 }

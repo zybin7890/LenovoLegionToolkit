@@ -277,6 +277,19 @@ std::expected<void, std::string> LegionController::set_power_led(int value) cons
   return sysfs_.set_power_led(value);
 }
 
+std::expected<void, std::string> LegionController::set_automation(const AutomationConfig& cfg) const {
+  auto profile = [](const AutomationProfile& p) {
+    auto flag = [](std::optional<bool> v) { return !v ? "-" : *v ? "on" : "off"; };
+    return std::format("{} {} {} {}", p.power_mode ? to_string(*p.power_mode) : "-",
+                       p.kbd_brightness ? std::to_string(*p.kbd_brightness) : "-",
+                       flag(p.overdrive), flag(p.conservation_mode));
+  };
+  // The daemon owns both the saved file and the live profiles. A direct
+  // sysfs write cannot implement persistent, event-driven rules.
+  return send_ipc_mutation(std::format("SET_AUTOMATION {} {} {} {}",
+      cfg.enabled ? "on" : "off", cfg.poll_interval_ms, profile(cfg.on_ac), profile(cfg.on_battery)));
+}
+
 std::expected<void, std::string> LegionController::reload_daemon_config() const {
   if (should_use_ipc()) {
     return send_ipc_mutation("RELOAD_CONFIG");

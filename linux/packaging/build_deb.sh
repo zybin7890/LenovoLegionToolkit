@@ -49,11 +49,11 @@ install -m 0644 "${SRC_DIR}/packaging/doc/LICENSE" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/LICENSE"
 install -m 0644 "${SRC_DIR}/packaging/doc/copyright" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/copyright"
-install -m 0644 "${SRC_DIR}/packaging/doc/README.md" \
+install -m 0644 "${SRC_DIR}/README.md" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/README.md"
 
 # Detect shared library dependencies cleanly via dpkg-shlibdeps or fallback
-DEPENDS_LINE="libc6 (>= 2.38), libstdc++6 (>= 14), libgcc-s1, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0"
+DEPENDS_LINE="libc6 (>= 2.38), libstdc++6 (>= 14), libgcc-s1, libqt6widgets6 (>= 6.8), libqt6concurrent6 (>= 6.8), libkf6globalaccel6"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
   TMP_CTRL="$(mktemp -d /tmp/llt-shlib.XXXXXX)"
   mkdir -p "${TMP_CTRL}/debian"
@@ -82,17 +82,19 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 1.1.0-1
+Version: 2.0.0-1
 Section: utils
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
-Depends: ${DEPENDS_LINE}
+Depends: init-system-helpers, ${DEPENDS_LINE}, qt6-wayland, qt6-qpa-plugins
+Recommends: fonts-noto-cjk, kscreen, libkf6kcmutils-bin
+Suggests: fwupd, plasma-discover
 Maintainer: Lenovo Legion Toolkit Linux Contributors <noreply@example.org>
 Homepage: https://github.com/zybin7890/LenovoLegionToolkit
 Description: Native C++26 Linux control toolkit for Lenovo Legion laptops
  Provides a privileged sysfs/ACPI hardware daemon (legion-toolkitd),
- full-featured CLI (legion-toolkit-cli / llt), and dark-themed GTK3
+ full-featured CLI (legion-toolkit-cli / llt), and Qt 6 KDE Wayland
  desktop dashboard (legion-toolkit) for thermal modes (including Extreme),
  mainline lenovo-wmi-other hwmon & custom power limits, battery
  charge_types/thresholds, hardware switches, 4-zone RGB keyboard
@@ -106,6 +108,18 @@ cat > "${STAGE_DIR}/DEBIAN/conffiles" <<'EOF'
 EOF
 chmod 0644 "${STAGE_DIR}/DEBIAN/conffiles"
 
+cat > "${STAGE_DIR}/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+set -e
+# dpkg may supply a previous version even on install after remove.
+if [ "$1" = install ]; then
+  touch /run/lenovo-legion-toolkit.install
+else
+  rm -f /run/lenovo-legion-toolkit.install
+fi
+EOF
+chmod 0755 "${STAGE_DIR}/DEBIAN/preinst"
+
 cat > "${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
@@ -115,8 +129,14 @@ if [ "$1" = "configure" ]; then
   fi
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
-    systemctl enable lenovo-legion-toolkit.service >/dev/null 2>&1 || true
+    if [ -f /run/lenovo-legion-toolkit.install ]; then
+      systemctl enable lenovo-legion-toolkit.service
+      deb-systemd-invoke start lenovo-legion-toolkit.service
+    elif systemctl is-active --quiet lenovo-legion-toolkit.service || systemctl is-enabled --quiet lenovo-legion-toolkit.service; then
+      deb-systemd-invoke restart lenovo-legion-toolkit.service
+    fi
   fi
+  rm -f /run/lenovo-legion-toolkit.install
   if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
   fi
@@ -145,7 +165,8 @@ cat > "${STAGE_DIR}/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "purge" ]; then
-  rm -rf /etc/lenovo-legion-toolkit
+  rm -f /etc/lenovo-legion-toolkit/automation.ini
+  rmdir /etc/lenovo-legion-toolkit 2>/dev/null || true
   rm -f /run/lenovo-legion-toolkit.sock
 fi
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then

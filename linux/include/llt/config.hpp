@@ -11,6 +11,7 @@ namespace llt {
 
 [[nodiscard]] std::filesystem::path system_config_path();
 [[nodiscard]] std::filesystem::path user_config_path();
+[[nodiscard]] std::filesystem::path automation_config_path();
 [[nodiscard]] std::vector<std::filesystem::path> config_search_paths();
 
 [[nodiscard]] AutomationConfig load_automation_config();

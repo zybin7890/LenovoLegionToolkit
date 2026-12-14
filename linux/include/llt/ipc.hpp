@@ -27,6 +27,7 @@ enum class IpcCommandKind : std::uint8_t {
   SetPowerLimit,
   SetChargeThreshold,
   SetPowerLed,
+  SetAutomation,
   ReloadConfig
 };
 
@@ -45,6 +46,7 @@ struct IpcCommand {
   int charge_start{0};
   int charge_end{0};
   int power_led_value{0};
+  AutomationConfig automation;
 };
 
 struct IpcPeerCred {

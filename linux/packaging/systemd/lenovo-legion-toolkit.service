@@ -1,7 +1,7 @@
 [Unit]
 Description=Lenovo Legion Toolkit Daemon (C++26)
 Documentation=file:///usr/share/doc/lenovo-legion-toolkit/README.md
-After=multi-user.target
+After=local-fs.target
 
 [Service]
 Type=simple

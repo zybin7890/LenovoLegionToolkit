@@ -122,6 +122,7 @@ bool is_ipc_mutation(IpcCommandKind kind) noexcept {
     case IpcCommandKind::SetPowerLimit:
     case IpcCommandKind::SetChargeThreshold:
     case IpcCommandKind::SetPowerLed:
+    case IpcCommandKind::SetAutomation:
     case IpcCommandKind::ReloadConfig:
       return true;
   }
@@ -261,6 +262,35 @@ std::expected<IpcCommand, std::string> parse_and_validate_ipc_request(std::strin
   }
   if (verb == "POWER" && tokens.size() == 1) {
     cmd.kind = IpcCommandKind::Power;
+    return cmd;
+  }
+  if (verb == "SET_AUTOMATION" && tokens.size() == 11) {
+    // Fixed-width, typed fields only. Never accept a path or raw INI over IPC.
+    auto number = [](const std::string& s, int low, int high) -> std::optional<int> {
+      int n{};
+      const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+      if (ec != std::errc{} || end != s.data() + s.size() || n < low || n > high) return {};
+      return n;
+    };
+    auto profile = [&](AutomationProfile& p, std::size_t i) {
+      if (tokens[i] != "-") {
+        p.power_mode = parse_power_mode(tokens[i]);
+        if (!p.power_mode || *p.power_mode == PowerMode::Unknown) return false;
+      }
+      if (tokens[i + 1] != "-" && !(p.kbd_brightness = number(tokens[i + 1], 0, 255))) return false;
+      if (tokens[i + 2] != "-" && !(p.overdrive = parse_on_off(tokens[i + 2]))) return false;
+      if (tokens[i + 3] != "-" && !(p.conservation_mode = parse_on_off(tokens[i + 3]))) return false;
+      return true;
+    };
+    const auto enabled = parse_on_off(tokens[1]);
+    const auto interval = number(tokens[2], 250, 60000);
+    if (!enabled || !interval || !profile(cmd.automation.on_ac, 3) ||
+        !profile(cmd.automation.on_battery, 7)) {
+      return std::unexpected("invalid automation profile");
+    }
+    cmd.kind = IpcCommandKind::SetAutomation;
+    cmd.automation.enabled = *enabled;
+    cmd.automation.poll_interval_ms = *interval;
     return cmd;
   }
   if (verb == "RELOAD_CONFIG" && tokens.size() == 1) {
@@ -524,6 +554,17 @@ std::string execute_ipc_command(const IpcCommand& cmd, const SysfsBackend& sysfs
       }
       return std::format("{{\"ok\":true,\"power_led\":{}}}", target);
     }
+    case IpcCommandKind::SetAutomation: {
+      const auto path = automation_config_path();
+      const fs::path temp = path.string() + ".new";
+      if (auto saved = save_automation_config(cmd.automation, temp); !saved) {
+        return make_error_json(saved.error());
+      }
+      std::error_code ec;
+      fs::rename(temp, path, ec);
+      if (ec) return make_error_json("failed to publish automation rules: " + ec.message());
+      return R"({"ok":true})";
+    }
     case IpcCommandKind::ReloadConfig: {
       const auto cfg = load_automation_config();
       return std::format("{{\"ok\":true,\"automation_enabled\":{}}}",
@@ -555,6 +596,9 @@ std::expected<std::string, std::string> IpcClient::send_raw(std::string_view req
   addr.sun_family = AF_UNIX;
   std::memcpy(addr.sun_path, sock_str.data(), sock_str.size());
 
+  const timeval timeout{3, 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
     const int err = errno;
     ::close(fd);
@@ -568,7 +612,7 @@ std::expected<std::string, std::string> IpcClient::send_raw(std::string_view req
 
   std::size_t sent = 0;
   while (sent < payload.size()) {
-    const ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent, 0);
+    const ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent, MSG_NOSIGNAL);
     if (n <= 0) {
       const int err = errno;
       ::close(fd);

@@ -99,6 +99,10 @@ fs::path system_config_path() {
   return "/etc/lenovo-legion-toolkit/config.ini";
 }
 
+fs::path automation_config_path() {
+  return system_config_path().parent_path() / "automation.ini";
+}
+
 fs::path user_config_path() {
   if (const char* override_usr = std::getenv("LLT_CONFIG_PATH");
       override_usr != nullptr && *override_usr != '\0') {
@@ -168,6 +172,14 @@ std::expected<AutomationConfig, std::string> parse_automation_ini(std::string_vi
 }
 
 AutomationConfig load_automation_config() {
+  // A complete, daemon-managed profile takes precedence. Empty fields must
+  // explicitly disable old actions instead of merging settings from another UID.
+  const auto managed = automation_config_path();
+  if (std::ifstream in{managed}; in) {
+    std::ostringstream content;
+    content << in.rdbuf();
+    if (auto cfg = parse_automation_ini(content.str(), managed.string())) return *cfg;
+  }
   AutomationConfig merged;
   std::error_code ec;
   for (const auto& path : config_search_paths()) {

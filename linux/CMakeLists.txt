@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 1.1.0 LANGUAGES CXX)
+project(lenovo_legion_toolkit VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,17 +7,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(LLT_BUILD_TESTS "Build C++26 CTest suite" ON)
-option(LLT_BUILD_GUI "Build GTK3 desktop GUI" ON)
+option(LLT_BUILD_GUI "Build Qt 6 desktop GUI" ON)
 
 find_package(Threads REQUIRED)
 if(LLT_BUILD_GUI)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+  find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Concurrent)
+  find_package(KF6GlobalAccel REQUIRED)
 endif()
 
 add_library(llt_compile_options INTERFACE)
 target_compile_options(llt_compile_options INTERFACE
-  -std=c++26
+  $<$<COMPILE_LANGUAGE:CXX>:-std=c++26>
+  $<$<COMPILE_LANGUAGE:C>:-std=c23>
   -m64
   -O2
   -Wall
@@ -62,11 +63,12 @@ target_link_libraries(legion-toolkit-cli PRIVATE
 if(LLT_BUILD_GUI)
   add_executable(legion-toolkit
     src/gui/main.cpp
+    src/gui/machine.c
   )
   target_link_libraries(legion-toolkit PRIVATE
     llt_core
     llt_compile_options
-    PkgConfig::GTK3
+    Qt6::Widgets Qt6::Concurrent KF6::GlobalAccel
   )
 endif()
 

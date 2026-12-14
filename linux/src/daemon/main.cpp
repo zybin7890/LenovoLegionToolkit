@@ -79,7 +79,7 @@ void apply_automation_profile(const llt::SysfsBackend& sysfs,
 }
 
 void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::AutomationConfig& cfg,
-                   int& last_ac, const llt::IpcAuthPolicy& auth_policy) {
+                   int& last_ac, const llt::IpcAuthPolicy& auth_policy, bool automation_allowed) {
   std::optional<llt::IpcPeerCred> peer_cred;
   struct ucred uc{};
   socklen_t ulen = sizeof(uc);
@@ -94,18 +94,15 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
   std::string line;
   char buf[1025];
   pollfd pfd{client_fd, POLLIN, 0};
-  const int pr = ::poll(&pfd, 1, 2000);
-  if (pr > 0 && (pfd.revents & POLLIN)) {
-    while (line.size() < 2048) {
-      const ssize_t n = ::recv(client_fd, buf, sizeof(buf) - 1, 0);
-      if (n <= 0) {
-        break;
-      }
-      line.append(buf, static_cast<std::size_t>(n));
-      if (line.find('\n') != std::string::npos) {
-        break;
-      }
-    }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (line.size() <= 1024 && line.find('\n') == std::string::npos) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0 || ::poll(&pfd, 1, static_cast<int>(left)) <= 0 || !(pfd.revents & POLLIN))
+      return;
+    const auto n = ::recv(client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    if (n <= 0) return;
+    line.append(buf, static_cast<std::size_t>(n));
   }
 
   std::string response;
@@ -116,8 +113,14 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
              (!peer_cred.has_value() ||
               !llt::is_peer_authorized_for_mutation(*peer_cred, auth_policy))) {
     response = R"({"ok":false,"error":"permission denied: peer not authorized for hardware writes"})";
+  } else if (parsed->kind == llt::IpcCommandKind::SetAutomation && !automation_allowed) {
+    response = R"({"ok":false,"error":"daemon started with --no-automation"})";
   } else {
     response = llt::execute_ipc_command(*parsed, sysfs);
+    if (parsed->kind == llt::IpcCommandKind::SetAutomation && response == R"({"ok":true})") {
+      cfg = parsed->automation;
+      last_ac = -1;
+    }
     if (parsed->kind == llt::IpcCommandKind::ReloadConfig) {
       cfg = llt::load_automation_config();
       last_ac = -1;
@@ -270,11 +273,13 @@ int main(int argc, char* argv[]) {
 
   while (!g_stop_requested.load(std::memory_order_relaxed)) {
     pollfd pfd{listen_fd, POLLIN, 0};
-    const int pr = ::poll(&pfd, 1, 500);
+    const int wait_ms = automation_allowed && cfg.enabled && cfg.poll_interval_ms < 500
+                            ? cfg.poll_interval_ms : 500;
+    const int pr = ::poll(&pfd, 1, wait_ms);
     if (pr > 0 && (pfd.revents & POLLIN)) {
       const int client_fd = ::accept(listen_fd, nullptr, nullptr);
       if (client_fd >= 0) {
-        handle_client(client_fd, sysfs, cfg, last_ac, auth_policy);
+        handle_client(client_fd, sysfs, cfg, last_ac, auth_policy, automation_allowed);
         ::close(client_fd);
       }
     } else if (pr < 0 && errno != EINTR) {
@@ -285,7 +290,7 @@ int main(int argc, char* argv[]) {
       const auto now = std::chrono::steady_clock::now();
       const auto elapsed_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(now - last_auto_check).count();
-      if (elapsed_ms >= cfg.poll_interval_ms) {
+      if (last_ac == -1 || elapsed_ms >= cfg.poll_interval_ms) {
         last_auto_check = now;
         if (const auto cur_ac = sysfs.read_ac_online()) {
           const int cur_state = *cur_ac ? 1 : 0;
