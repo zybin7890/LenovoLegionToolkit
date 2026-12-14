@@ -1,5 +1,5 @@
-# Lenovo Legion Toolkit udev rules for ACPI / ideapad_acpi / legion_laptop / kbd LED
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="VPC2004:00", RUN+="/bin/chgrp -R plugdev /sys%p", RUN+="/bin/chmod -R g+rw /sys%p"
-ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="legion_laptop", RUN+="/bin/chgrp -R plugdev /sys%p", RUN+="/bin/chmod -R g+rw /sys%p"
+# Lenovo Legion Toolkit udev rules (narrowed to explicit control attributes)
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="VPC2004:00", RUN+="/bin/sh -c 'for f in conservation_mode rapid_charge fn_lock touchpad camera_power usb_charging; do [ -e /sys%p/$f ] && chgrp plugdev /sys%p/$f && chmod g+rw /sys%p/$f; done; true'"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="legion_laptop", RUN+="/bin/sh -c 'for f in overdrive hybrid_mode gsync fan1_curve fan2_curve; do [ -e /sys%p/$f ] && chgrp plugdev /sys%p/$f && chmod g+rw /sys%p/$f; done; true'"
 ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*kbd_backlight*", RUN+="/bin/chgrp plugdev /sys%p/brightness", RUN+="/bin/chmod g+rw /sys%p/brightness"
 SUBSYSTEM=="power_supply", ACTION=="change", ENV{POWER_SUPPLY_ONLINE}=="*", TAG+="systemd"

@@ -9,10 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <grp.h>
+#include <pwd.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -83,7 +86,106 @@ std::string make_error_json(std::string_view msg) {
   return std::format("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
 }
 
+std::optional<gid_t> lookup_group_gid(const char* name) {
+  long buf_len = ::sysconf(_SC_GETGR_R_SIZE_MAX);
+  if (buf_len <= 0) {
+    buf_len = 4096;
+  }
+  std::vector<char> buf(static_cast<std::size_t>(buf_len));
+  group grp{};
+  group* result = nullptr;
+  while (::getgrnam_r(name, &grp, buf.data(), buf.size(), &result) == ERANGE) {
+    buf.resize(buf.size() * 2);
+  }
+  if (result == nullptr) {
+    return std::nullopt;
+  }
+  return result->gr_gid;
+}
+
 }  // namespace
+
+bool is_ipc_mutation(IpcCommandKind kind) noexcept {
+  switch (kind) {
+    case IpcCommandKind::Ping:
+    case IpcCommandKind::Status:
+    case IpcCommandKind::Fans:
+    case IpcCommandKind::Power:
+      return false;
+    case IpcCommandKind::SetMode:
+    case IpcCommandKind::SetConservation:
+    case IpcCommandKind::SetRapidCharge:
+    case IpcCommandKind::SetSwitch:
+    case IpcCommandKind::SetKbd:
+    case IpcCommandKind::SetKbdRgb:
+    case IpcCommandKind::SetFanCurve:
+    case IpcCommandKind::SetPowerLimit:
+    case IpcCommandKind::SetChargeThreshold:
+    case IpcCommandKind::SetPowerLed:
+    case IpcCommandKind::ReloadConfig:
+      return true;
+  }
+  return true;
+}
+
+bool is_peer_authorized_for_mutation(const IpcPeerCred& peer, const IpcAuthPolicy& policy) {
+  if (peer.uid == 0) {
+    return true;
+  }
+  if (policy.daemon_uid != 0 && peer.uid == policy.daemon_uid) {
+    return true;
+  }
+  if (!policy.allow_group_members) {
+    return false;
+  }
+
+  std::vector<gid_t> allowed_gids;
+  for (const char* gname : {"legion", "plugdev", "sudo", "wheel"}) {
+    if (const auto gid = lookup_group_gid(gname)) {
+      allowed_gids.push_back(*gid);
+    }
+  }
+  if (allowed_gids.empty()) {
+    return false;
+  }
+  const gid_t peer_gid = static_cast<gid_t>(peer.gid);
+  if (std::ranges::find(allowed_gids, peer_gid) != allowed_gids.end()) {
+    return true;
+  }
+
+  long pw_len = ::sysconf(_SC_GETPW_R_SIZE_MAX);
+  if (pw_len <= 0) {
+    pw_len = 4096;
+  }
+  std::vector<char> pw_buf(static_cast<std::size_t>(pw_len));
+  passwd pwd{};
+  passwd* pw_res = nullptr;
+  while (::getpwuid_r(static_cast<uid_t>(peer.uid), &pwd, pw_buf.data(), pw_buf.size(), &pw_res) == ERANGE) {
+    pw_buf.resize(pw_buf.size() * 2);
+  }
+  if (pw_res == nullptr || pw_res->pw_name == nullptr) {
+    return false;
+  }
+
+  int ngroups = 16;
+  std::vector<gid_t> groups(static_cast<std::size_t>(ngroups));
+  if (::getgrouplist(pw_res->pw_name, peer_gid, groups.data(), &ngroups) == -1) {
+    if (ngroups <= 0) {
+      return false;
+    }
+    groups.resize(static_cast<std::size_t>(ngroups));
+    if (::getgrouplist(pw_res->pw_name, peer_gid, groups.data(), &ngroups) == -1) {
+      return false;
+    }
+  }
+  groups.resize(static_cast<std::size_t>(ngroups));
+  for (const gid_t g : groups) {
+    if (std::ranges::find(allowed_gids, g) != allowed_gids.end()) {
+      return true;
+    }
+  }
+  return false;
+}
 
 fs::path default_socket_path() {
   if (const char* env_sock = std::getenv("LLT_SOCKET_PATH");
@@ -155,6 +257,10 @@ std::expected<IpcCommand, std::string> parse_and_validate_ipc_request(std::strin
   }
   if (verb == "FANS" && tokens.size() == 1) {
     cmd.kind = IpcCommandKind::Fans;
+    return cmd;
+  }
+  if (verb == "POWER" && tokens.size() == 1) {
+    cmd.kind = IpcCommandKind::Power;
     return cmd;
   }
   if (verb == "RELOAD_CONFIG" && tokens.size() == 1) {
@@ -274,6 +380,58 @@ std::expected<IpcCommand, std::string> parse_and_validate_ipc_request(std::strin
     }
     return cmd;
   }
+  if (verb == "SET_POWER_LIMIT" && tokens.size() == 3) {
+    if (!is_valid_power_limit_attr_name(tokens[1])) {
+      return std::unexpected("invalid or disallowed power limit attribute");
+    }
+    int val = 0;
+    const auto [ptr, ec] =
+        std::from_chars(tokens[2].data(), tokens[2].data() + tokens[2].size(), val);
+    if (ec != std::errc{} || ptr != tokens[2].data() + tokens[2].size() || val < 0 || val > 10000) {
+      return std::unexpected("invalid power limit integer value");
+    }
+    cmd.kind = IpcCommandKind::SetPowerLimit;
+    cmd.power_attr = tokens[1];
+    cmd.power_value = val;
+    return cmd;
+  }
+  if (verb == "SET_CHARGE_THRESHOLD" && tokens.size() == 3) {
+    int start_pct = 0;
+    int end_pct = 0;
+    const auto [p1, ec1] =
+        std::from_chars(tokens[1].data(), tokens[1].data() + tokens[1].size(), start_pct);
+    const auto [p2, ec2] =
+        std::from_chars(tokens[2].data(), tokens[2].data() + tokens[2].size(), end_pct);
+    if (ec1 != std::errc{} || p1 != tokens[1].data() + tokens[1].size() ||
+        ec2 != std::errc{} || p2 != tokens[2].data() + tokens[2].size() ||
+        start_pct < 0 || start_pct > 99 || end_pct < 1 || end_pct > 100 ||
+        start_pct >= end_pct) {
+      return std::unexpected("invalid charge thresholds (expected 0<=start<end<=100)");
+    }
+    cmd.kind = IpcCommandKind::SetChargeThreshold;
+    cmd.charge_start = start_pct;
+    cmd.charge_end = end_pct;
+    return cmd;
+  }
+  if (verb == "SET_POWER_LED" && tokens.size() == 2) {
+    const std::string arg = to_lower_copy(tokens[1]);
+    cmd.kind = IpcCommandKind::SetPowerLed;
+    if (arg == "on") {
+      cmd.power_led_value = -1;
+      return cmd;
+    }
+    if (arg == "off") {
+      cmd.power_led_value = 0;
+      return cmd;
+    }
+    int val = 0;
+    const auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), val);
+    if (ec != std::errc{} || ptr != arg.data() + arg.size() || val < 0 || val > 255) {
+      return std::unexpected("invalid power LED value (expected on|off|0..255)");
+    }
+    cmd.power_led_value = val;
+    return cmd;
+  }
 
   return std::unexpected("unknown command or invalid argument count");
 }
@@ -338,6 +496,33 @@ std::string execute_ipc_command(const IpcCommand& cmd, const SysfsBackend& sysfs
         return make_error_json(res.error());
       }
       return R"({"ok":true})";
+    }
+    case IpcCommandKind::Power:
+      return std::format("{{\"ok\":true,\"power\":{}}}", to_json(sysfs.read_power_limits()));
+    case IpcCommandKind::SetPowerLimit: {
+      if (const auto res = sysfs.set_power_limit(cmd.power_attr, cmd.power_value); !res) {
+        return make_error_json(res.error());
+      }
+      return std::format("{{\"ok\":true,\"attr\":\"{}\",\"value\":{}}}",
+                         json_escape(cmd.power_attr), cmd.power_value);
+    }
+    case IpcCommandKind::SetChargeThreshold: {
+      if (const auto res = sysfs.set_charge_thresholds(cmd.charge_start, cmd.charge_end); !res) {
+        return make_error_json(res.error());
+      }
+      return std::format("{{\"ok\":true,\"start\":{},\"end\":{}}}",
+                         cmd.charge_start, cmd.charge_end);
+    }
+    case IpcCommandKind::SetPowerLed: {
+      int target = cmd.power_led_value;
+      if (target < 0) {
+        const auto cur = sysfs.read_power_led();
+        target = cur.available && cur.max_brightness > 0 ? cur.max_brightness : 1;
+      }
+      if (const auto res = sysfs.set_power_led(target); !res) {
+        return make_error_json(res.error());
+      }
+      return std::format("{{\"ok\":true,\"power_led\":{}}}", target);
     }
     case IpcCommandKind::ReloadConfig: {
       const auto cfg = load_automation_config();

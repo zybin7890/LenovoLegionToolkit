@@ -117,6 +117,11 @@ entry, textview, spinbutton, combobox button {
 }
 )CSS";
 
+struct PowerLimitRow {
+  std::string attr_name;
+  GtkWidget* scale{nullptr};
+};
+
 struct AppState {
   llt::LegionController controller;
   llt::AutomationConfig config;
@@ -130,8 +135,14 @@ struct AppState {
   GtkWidget* btn_quiet{nullptr};
   GtkWidget* btn_balanced{nullptr};
   GtkWidget* btn_performance{nullptr};
+  GtkWidget* btn_extreme{nullptr};
   GtkWidget* btn_custom{nullptr};
   GtkWidget* power_source_label{nullptr};
+
+  // Custom Power Limits (lenovo-wmi-other firmware-attributes)
+  GtkWidget* power_limits_box{nullptr};
+  std::vector<PowerLimitRow> power_limit_rows;
+  bool power_limits_initialized{false};
 
   // Battery
   GtkWidget* bat_summary_label{nullptr};
@@ -237,6 +248,103 @@ std::vector<llt::FanCurvePoint> parse_curve_csv(std::string_view text) {
   return pts;
 }
 
+void destroy_child_widget(GtkWidget* w, gpointer /*user_data*/) {
+  gtk_widget_destroy(w);
+}
+
+void on_apply_power_limit_clicked(GtkWidget* btn, gpointer user_data) {
+  auto* app = static_cast<AppState*>(user_data);
+  const auto idx = static_cast<std::size_t>(
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "limit_index")));
+  if (idx >= app->power_limit_rows.size()) {
+    return;
+  }
+  const auto& row = app->power_limit_rows[idx];
+  const int val = static_cast<int>(gtk_range_get_value(GTK_RANGE(row.scale)));
+  if (const auto res = app->controller.set_power_limit(row.attr_name, val); !res) {
+    set_feedback(app, std::format("{} failed: {}", row.attr_name, res.error()), true);
+  } else {
+    set_feedback(app, std::format("Power limit {} applied: {}", row.attr_name, val), false);
+  }
+}
+
+void sync_power_limits_ui(AppState* app, const std::vector<llt::PowerLimitAttribute>& limits) {
+  if (!app->power_limits_box) {
+    return;
+  }
+  bool same_schema = app->power_limits_initialized &&
+                     app->power_limit_rows.size() == limits.size();
+  if (same_schema) {
+    for (std::size_t i = 0; i < limits.size(); ++i) {
+      if (app->power_limit_rows[i].attr_name != limits[i].name) {
+        same_schema = false;
+        break;
+      }
+    }
+  }
+
+  if (same_schema) {
+    for (std::size_t i = 0; i < limits.size(); ++i) {
+      GtkWidget* scale = app->power_limit_rows[i].scale;
+      if (scale && !gtk_widget_has_focus(scale)) {
+        gtk_range_set_range(GTK_RANGE(scale),
+                            static_cast<double>(limits[i].min_value),
+                            static_cast<double>(std::max(limits[i].min_value + 1, limits[i].max_value)));
+        gtk_range_set_value(GTK_RANGE(scale), static_cast<double>(limits[i].current_value));
+      }
+    }
+    return;
+  }
+
+  gtk_container_foreach(GTK_CONTAINER(app->power_limits_box), destroy_child_widget, nullptr);
+  app->power_limit_rows.clear();
+  app->power_limits_initialized = true;
+
+  if (limits.empty()) {
+    GtkWidget* empty_lbl = gtk_label_new("No firmware-attributes power limits detected");
+    gtk_widget_set_halign(empty_lbl, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(empty_lbl), "llt-muted");
+    gtk_box_pack_start(GTK_BOX(app->power_limits_box), empty_lbl, FALSE, FALSE, 0);
+    gtk_widget_show_all(app->power_limits_box);
+    return;
+  }
+
+  for (std::size_t i = 0; i < limits.size(); ++i) {
+    const auto& lim = limits[i];
+    GtkWidget* item_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    GtkWidget* caption = gtk_label_new(
+        std::format("{} ({}..{}, step {}) — {}",
+                    lim.name, lim.min_value, lim.max_value, lim.scalar_increment, lim.display_name)
+            .c_str());
+    gtk_widget_set_halign(caption, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(caption), "llt-muted");
+    gtk_box_pack_start(GTK_BOX(item_box), caption, FALSE, FALSE, 0);
+
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* scale = gtk_scale_new_with_range(
+        GTK_ORIENTATION_HORIZONTAL,
+        static_cast<double>(lim.min_value),
+        static_cast<double>(std::max(lim.min_value + 1, lim.max_value)),
+        static_cast<double>(std::max(1, lim.scalar_increment)));
+    gtk_scale_set_digits(GTK_SCALE(scale), 0);
+    gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(scale), static_cast<double>(lim.current_value));
+
+    GtkWidget* apply_btn = gtk_button_new_with_label("Apply");
+    gtk_style_context_add_class(gtk_widget_get_style_context(apply_btn), "llt-primary");
+    g_object_set_data(G_OBJECT(apply_btn), "limit_index", GINT_TO_POINTER(static_cast<int>(i)));
+    g_signal_connect(apply_btn, "clicked", G_CALLBACK(on_apply_power_limit_clicked), app);
+
+    gtk_box_pack_start(GTK_BOX(row), scale, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), apply_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(item_box), row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->power_limits_box), item_box, FALSE, FALSE, 2);
+
+    app->power_limit_rows.push_back(PowerLimitRow{lim.name, scale});
+  }
+  gtk_widget_show_all(app->power_limits_box);
+}
+
 void refresh_ui(AppState* app) {
   if (!app) {
     return;
@@ -261,6 +369,7 @@ void refresh_ui(AppState* app) {
   update_mode_button_style(app->btn_quiet, snap.power_mode == llt::PowerMode::Quiet);
   update_mode_button_style(app->btn_balanced, snap.power_mode == llt::PowerMode::Balanced);
   update_mode_button_style(app->btn_performance, snap.power_mode == llt::PowerMode::Performance);
+  update_mode_button_style(app->btn_extreme, snap.power_mode == llt::PowerMode::Extreme);
   update_mode_button_style(app->btn_custom, snap.power_mode == llt::PowerMode::Custom);
   if (app->power_source_label) {
     gtk_label_set_text(
@@ -268,6 +377,8 @@ void refresh_ui(AppState* app) {
         std::format("Active: {} (source: {})", llt::to_string(snap.power_mode), snap.power_mode_source)
             .c_str());
   }
+
+  sync_power_limits_ui(app, snap.power_limits);
 
   // Battery
   if (app->bat_summary_label && app->bat_detail_label) {
@@ -286,14 +397,24 @@ void refresh_ui(AppState* app) {
                       b.name, b.capacity_pct, b.status,
                       b.ac_online.has_value() ? (*b.ac_online ? "Plugged" : "Battery") : "Unknown")
               .c_str());
+      std::string extra;
+      if (b.charge_type.has_value()) {
+        extra += std::format(" | Charge Type: {}", *b.charge_type);
+      }
+      if (b.charge_start_threshold.has_value() || b.charge_end_threshold.has_value()) {
+        extra += std::format(" | Thresholds: {}-{}%",
+                             b.charge_start_threshold.value_or(0),
+                             b.charge_end_threshold.value_or(100));
+      }
       gtk_label_set_text(
           GTK_LABEL(app->bat_detail_label),
-          std::format("Power: {:.2f} W | Voltage: {:.2f} V | Temp: {} | Cycles: {} | Health: {:.1f}%",
+          std::format("Power: {:.2f} W | Voltage: {:.2f} V | Temp: {} | Cycles: {} | Health: {:.1f}%{}",
                       b.power_watts,
                       b.voltage_volts,
                       b.has_temp ? std::format("{:.1f} C", b.temp_celsius) : "N/A",
                       b.cycle_count >= 0 ? std::to_string(b.cycle_count) : "N/A",
-                      b.health_pct >= 0.0 ? b.health_pct : 0.0)
+                      b.health_pct >= 0.0 ? b.health_pct : 0.0,
+                      extra)
               .c_str());
     }
   }
@@ -305,12 +426,19 @@ void refresh_ui(AppState* app) {
     std::ostringstream gss;
     gss << "Mode: " << snap.gpu.mode_summary;
     for (const auto& d : snap.gpu.devices) {
-      gss << std::format("\n• {} {} [{}] ({}) power={}",
+      gss << std::format("\n• {} {} [{}] ({}) power={} ({})",
                          d.slot,
                          d.vendor_name,
                          d.device_id,
                          d.drm_card.empty() ? "pci" : d.drm_card,
-                         d.runtime_status);
+                         d.runtime_status,
+                         d.power_state);
+    }
+    if (!snap.gpu.blockers.empty()) {
+      gss << "\nActive dGPU holders:";
+      for (const auto& blk : snap.gpu.blockers) {
+        gss << std::format("\n  - {} (pid {}) -> {}", blk.name, blk.pid, blk.device);
+      }
     }
     gtk_label_set_text(GTK_LABEL(app->gpu_label), gss.str().c_str());
   }
@@ -498,8 +626,10 @@ int mode_to_combo_index(const std::optional<llt::PowerMode>& m) {
       return 1;
     case llt::PowerMode::Performance:
       return 2;
-    case llt::PowerMode::Custom:
+    case llt::PowerMode::Extreme:
       return 3;
+    case llt::PowerMode::Custom:
+      return 4;
     case llt::PowerMode::Unknown:
       return 1;
   }
@@ -515,6 +645,8 @@ llt::PowerMode combo_index_to_mode(int idx) {
     case 2:
       return llt::PowerMode::Performance;
     case 3:
+      return llt::PowerMode::Extreme;
+    case 4:
       return llt::PowerMode::Custom;
     default:
       return llt::PowerMode::Balanced;
@@ -587,6 +719,7 @@ GtkWidget* make_mode_combo(int active_idx) {
   gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "quiet");
   gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "balanced");
   gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "performance");
+  gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "extreme");
   gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), "custom");
   gtk_combo_box_set_active(GTK_COMBO_BOX(combo), active_idx);
   return combo;
@@ -629,8 +762,12 @@ void build_ui(AppState* app) {
   gtk_box_pack_start(GTK_BOX(root_box), notebook, TRUE, TRUE, 0);
 
   // --- Tab 1: Dashboard ---
+  GtkWidget* dash_scroll = gtk_scrolled_window_new(nullptr, nullptr);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(dash_scroll),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   GtkWidget* dash_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
   gtk_container_set_border_width(GTK_CONTAINER(dash_page), 12);
+  gtk_container_add(GTK_CONTAINER(dash_scroll), dash_page);
 
   GtkWidget* mode_card = nullptr;
   make_card("Thermal / Power Mode", &mode_card);
@@ -645,6 +782,7 @@ void build_ui(AppState* app) {
   app->btn_quiet = make_mode_btn("Quiet", llt::PowerMode::Quiet);
   app->btn_balanced = make_mode_btn("Balanced", llt::PowerMode::Balanced);
   app->btn_performance = make_mode_btn("Performance", llt::PowerMode::Performance);
+  app->btn_extreme = make_mode_btn("Extreme", llt::PowerMode::Extreme);
   app->btn_custom = make_mode_btn("Custom", llt::PowerMode::Custom);
   gtk_box_pack_start(GTK_BOX(mode_card), mode_row, FALSE, FALSE, 0);
   app->power_source_label = gtk_label_new("Active: unknown");
@@ -652,6 +790,12 @@ void build_ui(AppState* app) {
   gtk_style_context_add_class(gtk_widget_get_style_context(app->power_source_label), "llt-muted");
   gtk_box_pack_start(GTK_BOX(mode_card), app->power_source_label, FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(dash_page), mode_card, FALSE, FALSE, 0);
+
+  GtkWidget* limits_card = nullptr;
+  make_card("Custom Power Limits (lenovo-wmi-other)", &limits_card);
+  app->power_limits_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_box_pack_start(GTK_BOX(limits_card), app->power_limits_box, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(dash_page), limits_card, FALSE, FALSE, 0);
 
   GtkWidget* bat_card = nullptr;
   make_card("Battery & Power Delivery", &bat_card);
@@ -686,7 +830,7 @@ void build_ui(AppState* app) {
   gtk_box_pack_start(GTK_BOX(bottom_split), therm_card, TRUE, TRUE, 0);
 
   gtk_box_pack_start(GTK_BOX(dash_page), bottom_split, TRUE, TRUE, 0);
-  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), dash_page, gtk_label_new("Dashboard"));
+  gtk_notebook_append_page(GTK_NOTEBOOK(notebook), dash_scroll, gtk_label_new("Dashboard"));
 
   // --- Tab 2: Hardware & Keyboard ---
   GtkWidget* hw_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
@@ -864,8 +1008,8 @@ int run_self_test(int argc, char* argv[]) {
 
   if (gtk_init_check(&argc, &argv)) {
     build_ui(app.get());
-    if (!app->window || !app->btn_quiet || !app->sw_conservation || !app->kbd_scale ||
-        !app->auto_enabled_switch) {
+    if (!app->window || !app->btn_quiet || !app->btn_extreme || !app->power_limits_box ||
+        !app->sw_conservation || !app->kbd_scale || !app->auto_enabled_switch) {
       std::cerr << "GUI self-test failed widget creation\n";
       return 1;
     }

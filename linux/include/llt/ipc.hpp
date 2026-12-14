@@ -23,6 +23,10 @@ enum class IpcCommandKind : std::uint8_t {
   SetKbd,
   SetKbdRgb,
   SetFanCurve,
+  Power,
+  SetPowerLimit,
+  SetChargeThreshold,
+  SetPowerLed,
   ReloadConfig
 };
 
@@ -36,10 +40,29 @@ struct IpcCommand {
   std::array<RgbColor, 4> kbd_zones{};
   int fan_index{1};
   std::vector<FanCurvePoint> fan_curve;
+  std::string power_attr;
+  int power_value{0};
+  int charge_start{0};
+  int charge_end{0};
+  int power_led_value{0};
+};
+
+struct IpcPeerCred {
+  std::uint32_t pid{0};
+  std::uint32_t uid{0};
+  std::uint32_t gid{0};
+};
+
+struct IpcAuthPolicy {
+  std::uint32_t daemon_uid{0};
+  bool allow_group_members{true};
 };
 
 [[nodiscard]] std::filesystem::path default_socket_path();
 [[nodiscard]] bool contains_unsafe_chars(std::string_view text) noexcept;
+[[nodiscard]] bool is_ipc_mutation(IpcCommandKind kind) noexcept;
+[[nodiscard]] bool is_peer_authorized_for_mutation(const IpcPeerCred& peer,
+                                                   const IpcAuthPolicy& policy);
 [[nodiscard]] std::expected<IpcCommand, std::string> parse_and_validate_ipc_request(std::string_view line);
 [[nodiscard]] std::string execute_ipc_command(const IpcCommand& cmd, const SysfsBackend& sysfs);
 

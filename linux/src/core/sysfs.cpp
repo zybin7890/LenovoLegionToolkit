@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
@@ -148,6 +150,70 @@ std::vector<FanCurvePoint> parse_curve_text(std::string_view text) {
   return points;
 }
 
+bool is_legion_hwmon_name(std::string_view hwmon_name) {
+  const auto lower = to_lower_copy(hwmon_name);
+  return lower == "legion_hwmon" || lower == "legion" ||
+         lower == "lenovo_wmi_other" || lower == "lenovo-wmi-other";
+}
+
+bool is_lenovo_wmi_fw_attr_dir(std::string_view dir_name) {
+  const auto lower = to_lower_copy(dir_name);
+  return lower.starts_with("lenovo-wmi-other") || lower.starts_with("lenovo_wmi_other");
+}
+
+struct ParsedChargeTypes {
+  std::vector<std::string> tokens;
+  std::optional<std::string> active;
+};
+
+ParsedChargeTypes parse_charge_types(std::string_view raw) {
+  ParsedChargeTypes res;
+  for (const auto& tok : split_ws(raw)) {
+    if (tok.size() >= 2 && tok.front() == '[' && tok.back() == ']') {
+      std::string clean = tok.substr(1, tok.size() - 2);
+      res.active = clean;
+      res.tokens.push_back(std::move(clean));
+    } else {
+      res.tokens.push_back(tok);
+    }
+  }
+  if (!res.active.has_value() && res.tokens.size() == 1) {
+    res.active = res.tokens.front();
+  }
+  return res;
+}
+
+std::optional<std::string> find_charge_type_token(const ParsedChargeTypes& ct,
+                                                  std::string_view target_lower) {
+  for (const auto& tok : ct.tokens) {
+    if (to_lower_copy(tok) == target_lower) {
+      return tok;
+    }
+  }
+  return std::nullopt;
+}
+
+bool is_all_digits(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  for (unsigned char ch : sv) {
+    if (!std::isdigit(ch)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_dgpu_awake(const GpuDeviceInfo& d) {
+  const auto rt = to_lower_copy(d.runtime_status);
+  const auto ps = to_lower_copy(d.power_state);
+  if (rt == "suspended" || ps == "d3hot" || ps == "d3cold") {
+    return false;
+  }
+  return rt == "active" || ps == "d0";
+}
+
 }  // namespace
 
 SysfsBackend::SysfsBackend() {
@@ -275,6 +341,26 @@ std::optional<fs::path> SysfsBackend::find_kbd_led_dir() const {
   return fallback;
 }
 
+std::optional<fs::path> SysfsBackend::find_power_led_dir() const {
+  const fs::path leds_dir = sysfs_root_ / "class/leds";
+  for (const auto& entry : sorted_entries(leds_dir)) {
+    const std::string name = to_lower_copy(entry.filename().string());
+    if (name.find("power") == std::string::npos) {
+      continue;
+    }
+    if (name.find("kbd") != std::string::npos ||
+        name.find("capslock") != std::string::npos ||
+        name.find("numlock") != std::string::npos ||
+        name.find("scrolllock") != std::string::npos ||
+        name.find("phy") != std::string::npos ||
+        name.find("igc-") != std::string::npos) {
+      continue;
+    }
+    return entry;
+  }
+  return std::nullopt;
+}
+
 std::optional<fs::path> SysfsBackend::find_battery_dir() const {
   const fs::path ps_dir = sysfs_root_ / "class/power_supply";
   for (const auto& entry : sorted_entries(ps_dir)) {
@@ -293,13 +379,21 @@ std::optional<fs::path> SysfsBackend::find_battery_dir() const {
 
 std::optional<fs::path> SysfsBackend::find_legion_hwmon_dir() const {
   const fs::path hwmon_dir = sysfs_root_ / "class/hwmon";
+  std::optional<fs::path> wmi_fallback;
   for (const auto& entry : sorted_entries(hwmon_dir)) {
     const auto name = read_sysfs_file(entry / "name");
-    if (name && (to_lower_copy(*name) == "legion_hwmon" || to_lower_copy(*name) == "legion")) {
+    if (!name) {
+      continue;
+    }
+    const auto lower = to_lower_copy(*name);
+    if (lower == "legion_hwmon" || lower == "legion") {
       return entry;
     }
+    if (!wmi_fallback && (lower == "lenovo_wmi_other" || lower == "lenovo-wmi-other")) {
+      wmi_fallback = entry;
+    }
   }
-  return std::nullopt;
+  return wmi_fallback;
 }
 
 std::vector<std::string> SysfsBackend::read_available_power_modes() const {
@@ -312,7 +406,7 @@ std::vector<std::string> SysfsBackend::read_available_power_modes() const {
       return split_ws(*res);
     }
   }
-  return {"quiet", "balanced", "performance", "custom"};
+  return {"quiet", "balanced", "performance", "extreme", "custom"};
 }
 
 std::pair<PowerMode, std::string> SysfsBackend::read_power_mode() const {
@@ -383,11 +477,14 @@ std::expected<void, std::string> SysfsBackend::set_power_mode(PowerMode mode) co
   std::error_code ec;
   if (fs::exists(acpi_profile, ec)) {
     const auto choices = read_available_power_modes();
+    auto has_choice = [&](std::string_view needle) {
+      return std::ranges::find(choices, needle) != choices.end();
+    };
     std::string target = std::string(to_string(mode));
-    if (mode == PowerMode::Quiet &&
-        std::ranges::find(choices, "quiet") == choices.end() &&
-        std::ranges::find(choices, "low-power") != choices.end()) {
+    if (mode == PowerMode::Quiet && !has_choice("quiet") && has_choice("low-power")) {
       target = "low-power";
+    } else if (mode == PowerMode::Extreme && !has_choice("extreme") && has_choice("max-power")) {
+      target = "max-power";
     }
     return write_sysfs_file(acpi_profile, target);
   }
@@ -412,6 +509,7 @@ std::expected<void, std::string> SysfsBackend::set_power_mode(PowerMode mode) co
         break;
       case PowerMode::Performance:
       case PowerMode::Custom:
+      case PowerMode::Extreme:
         code = "4";
         break;
       case PowerMode::Unknown:
@@ -538,22 +636,39 @@ BatteryTelemetry SysfsBackend::read_battery() const {
     compute_health("charge_full", "charge_full_design");
   }
 
-  if (!bat.conservation_mode.has_value()) {
-    if (const auto thresh = read_sysfs_file(*bat_dir / "charge_control_end_threshold")) {
-      if (const auto num = parse_ll(*thresh)) {
-        bat.conservation_mode = (*num <= 85);
-      }
+  if (const auto start_t = read_sysfs_file(*bat_dir / "charge_control_start_threshold")) {
+    if (const auto num = parse_ll(*start_t)) {
+      bat.charge_start_threshold = static_cast<int>(*num);
+    }
+  }
+  if (const auto end_t = read_sysfs_file(*bat_dir / "charge_control_end_threshold")) {
+    if (const auto num = parse_ll(*end_t)) {
+      bat.charge_end_threshold = static_cast<int>(*num);
     }
   }
 
-  if (!bat.rapid_charge.has_value()) {
-    if (const auto ct = read_sysfs_file(*bat_dir / "charge_types")) {
-      const auto lower = to_lower_copy(*ct);
-      if (lower.find("[fast]") != std::string::npos || lower == "fast") {
-        bat.rapid_charge = true;
-      } else if (lower.find("[standard]") != std::string::npos || lower == "standard") {
-        bat.rapid_charge = false;
-      }
+  std::optional<ParsedChargeTypes> parsed_ct;
+  if (const auto ct_raw = read_sysfs_file(*bat_dir / "charge_types")) {
+    parsed_ct = parse_charge_types(*ct_raw);
+    bat.available_charge_types = parsed_ct->tokens;
+    bat.charge_type = parsed_ct->active;
+  }
+
+  if (!bat.conservation_mode.has_value()) {
+    if (parsed_ct && parsed_ct->active.has_value() &&
+        find_charge_type_token(*parsed_ct, "long_life").has_value()) {
+      bat.conservation_mode = (to_lower_copy(*parsed_ct->active) == "long_life");
+    } else if (bat.charge_end_threshold.has_value()) {
+      bat.conservation_mode = (*bat.charge_end_threshold <= 85);
+    }
+  }
+
+  if (!bat.rapid_charge.has_value() && parsed_ct && parsed_ct->active.has_value()) {
+    const auto active_lower = to_lower_copy(*parsed_ct->active);
+    if (active_lower == "fast") {
+      bat.rapid_charge = true;
+    } else if (active_lower == "standard" || active_lower == "long_life") {
+      bat.rapid_charge = false;
     }
   }
 
@@ -570,6 +685,16 @@ std::expected<void, std::string> SysfsBackend::set_conservation_mode(bool enable
   }
   if (const auto bat = find_battery_dir()) {
     std::error_code ec;
+    const fs::path ct_path = *bat / "charge_types";
+    if (const auto ct_raw = read_sysfs_file(ct_path)) {
+      const auto ct = parse_charge_types(*ct_raw);
+      const auto long_life = find_charge_type_token(ct, "long_life");
+      const auto standard = find_charge_type_token(ct, "standard");
+      if (long_life.has_value()) {
+        const std::string target = enabled ? *long_life : standard.value_or("Standard");
+        return write_sysfs_file(ct_path, target);
+      }
+    }
     const fs::path thresh = *bat / "charge_control_end_threshold";
     if (fs::exists(thresh, ec)) {
       return write_sysfs_file(thresh, enabled ? "80" : "100");
@@ -588,12 +713,59 @@ std::expected<void, std::string> SysfsBackend::set_rapid_charge(bool enabled) co
   }
   if (const auto bat = find_battery_dir()) {
     std::error_code ec;
-    const fs::path ct = *bat / "charge_types";
-    if (fs::exists(ct, ec)) {
-      return write_sysfs_file(ct, enabled ? "Fast" : "Standard");
+    const fs::path ct_path = *bat / "charge_types";
+    if (fs::exists(ct_path, ec)) {
+      if (const auto ct_raw = read_sysfs_file(ct_path)) {
+        const auto ct = parse_charge_types(*ct_raw);
+        const auto fast = find_charge_type_token(ct, "fast").value_or("Fast");
+        const auto standard = find_charge_type_token(ct, "standard").value_or("Standard");
+        return write_sysfs_file(ct_path, enabled ? fast : standard);
+      }
+      return write_sysfs_file(ct_path, enabled ? "Fast" : "Standard");
     }
   }
   return std::unexpected("rapid_charge sysfs node not found");
+}
+
+std::expected<void, std::string> SysfsBackend::set_charge_thresholds(int start_pct,
+                                                                     int end_pct) const {
+  if (start_pct < 0 || start_pct > 99 || end_pct < 1 || end_pct > 100 || start_pct >= end_pct) {
+    return std::unexpected("invalid charge thresholds (expected 0<=start<end<=100)");
+  }
+  const auto bat = find_battery_dir();
+  if (!bat) {
+    return std::unexpected("battery sysfs node not found");
+  }
+
+  std::error_code ec;
+  const fs::path start_path = *bat / "charge_control_start_threshold";
+  const fs::path end_path = *bat / "charge_control_end_threshold";
+  const bool has_start = fs::exists(start_path, ec);
+  const bool has_end = fs::exists(end_path, ec);
+  if (!has_start && !has_end) {
+    return std::unexpected("charge_control_*_threshold sysfs nodes not found");
+  }
+
+  if (has_start && has_end) {
+    const auto cur_end_raw = read_sysfs_file(end_path);
+    const auto cur_end = cur_end_raw ? parse_ll(*cur_end_raw) : std::nullopt;
+    // Raise end threshold before raising start threshold to avoid kernel -EINVAL (start >= end).
+    if (cur_end && start_pct >= *cur_end) {
+      if (auto r = write_sysfs_file(end_path, std::to_string(end_pct)); !r) {
+        return r;
+      }
+      return write_sysfs_file(start_path, std::to_string(start_pct));
+    }
+    if (auto r = write_sysfs_file(start_path, std::to_string(start_pct)); !r) {
+      return r;
+    }
+    return write_sysfs_file(end_path, std::to_string(end_pct));
+  }
+
+  if (has_start) {
+    return write_sysfs_file(start_path, std::to_string(start_pct));
+  }
+  return write_sysfs_file(end_path, std::to_string(end_pct));
 }
 
 HardwareSwitchesState SysfsBackend::read_switches() const {
@@ -659,12 +831,15 @@ GpuState SysfsBackend::read_gpu_state() const {
     }
   }
 
-  // Map PCI slot -> DRM card name
+  // Map PCI slot -> DRM card & render nodes
   std::vector<std::pair<std::string, std::string>> slot_to_drm;
+  std::unordered_map<std::string, std::vector<std::string>> slot_to_drm_nodes;
   const fs::path drm_dir = sysfs_root_ / "class/drm";
   for (const auto& entry : sorted_entries(drm_dir)) {
-    const std::string card_name = entry.filename().string();
-    if (!card_name.starts_with("card") || card_name.find('-') != std::string::npos) {
+    const std::string node_name = entry.filename().string();
+    const bool is_card = node_name.starts_with("card") && node_name.find('-') == std::string::npos;
+    const bool is_render = node_name.starts_with("renderD");
+    if (!is_card && !is_render) {
       continue;
     }
     std::error_code ec;
@@ -672,12 +847,16 @@ GpuState SysfsBackend::read_gpu_state() const {
     if (fs::exists(dev_link, ec)) {
       const fs::path target = fs::weakly_canonical(dev_link, ec);
       if (!ec) {
-        slot_to_drm.emplace_back(target.filename().string(), card_name);
+        const std::string slot = target.filename().string();
+        if (is_card) {
+          slot_to_drm.emplace_back(slot, node_name);
+        }
+        slot_to_drm_nodes[slot].push_back(node_name);
       }
     }
   }
 
-  // Read NVIDIA procfs info if available
+  // Read NVIDIA procfs info if available (safe static file, does not wake PCI)
   std::string nvidia_model;
   const fs::path nv_gpus = proc_root_ / "driver/nvidia/gpus";
   for (const auto& entry : sorted_entries(nv_gpus)) {
@@ -697,6 +876,7 @@ GpuState SysfsBackend::read_gpu_state() const {
   }
 
   const fs::path pci_dir = sysfs_root_ / "bus/pci/devices";
+  std::vector<std::pair<GpuDeviceInfo, std::string>> raw_devices;
   for (const auto& entry : sorted_entries(pci_dir)) {
     const auto cls = read_sysfs_file(entry / "class");
     if (!cls || !is_display_pci_class(*cls)) {
@@ -708,6 +888,7 @@ GpuState SysfsBackend::read_gpu_state() const {
     info.vendor_name = pci_vendor_name(info.vendor_id);
     info.device_id = read_sysfs_file(entry / "device").value_or("unknown");
     info.runtime_status = read_sysfs_file(entry / "power/runtime_status").value_or("unknown");
+    info.power_state = read_sysfs_file(entry / "power_state").value_or("unknown");
     for (const auto& [slot, card] : slot_to_drm) {
       if (slot == info.slot) {
         info.drm_card = card;
@@ -717,7 +898,75 @@ GpuState SysfsBackend::read_gpu_state() const {
     if (info.vendor_name == "NVIDIA" && !nvidia_model.empty()) {
       info.driver_model = nvidia_model;
     }
-    gpu.devices.push_back(std::move(info));
+    const std::string boot_vga = read_sysfs_file(entry / "boot_vga").value_or("");
+    raw_devices.emplace_back(std::move(info), boot_vga);
+  }
+
+  bool any_nvidia_awake = false;
+  std::set<std::string> awake_dgpu_drm_paths;
+  for (const auto& [dev, boot_vga] : raw_devices) {
+    const bool is_nvidia = (to_lower_copy(dev.vendor_id) == "0x10de");
+    const bool is_dgpu = is_nvidia || (raw_devices.size() >= 2 && boot_vga != "1" &&
+                                       to_lower_copy(dev.vendor_id) != "0x8086");
+    if (is_dgpu && is_dgpu_awake(dev)) {
+      if (is_nvidia) {
+        any_nvidia_awake = true;
+      }
+      if (const auto it = slot_to_drm_nodes.find(dev.slot); it != slot_to_drm_nodes.end()) {
+        for (const auto& node : it->second) {
+          awake_dgpu_drm_paths.insert("/dev/dri/" + node);
+        }
+      }
+    }
+    gpu.devices.push_back(dev);
+  }
+
+  // Only inspect procfs FDs for dGPU blockers when a dGPU is actually awake
+  if (any_nvidia_awake || !awake_dgpu_drm_paths.empty()) {
+    std::error_code ec;
+    std::unordered_map<int, std::size_t> pid_to_idx;
+    std::set<std::pair<int, std::string>> seen_pid_dev;
+    for (auto p_it = fs::directory_iterator(proc_root_, ec);
+         !ec && p_it != fs::directory_iterator();
+         p_it.increment(ec)) {
+      const std::string pid_str = p_it->path().filename().string();
+      if (!is_all_digits(pid_str)) {
+        continue;
+      }
+      const auto pid_opt = parse_ll(pid_str);
+      if (!pid_opt || *pid_opt <= 0) {
+        continue;
+      }
+      const int pid = static_cast<int>(*pid_opt);
+      const fs::path fd_dir = p_it->path() / "fd";
+      std::error_code fd_ec;
+      for (auto f_it = fs::directory_iterator(fd_dir, fd_ec);
+           !fd_ec && f_it != fs::directory_iterator();
+           f_it.increment(fd_ec)) {
+        std::error_code link_ec;
+        const fs::path target = fs::read_symlink(f_it->path(), link_ec);
+        if (link_ec) {
+          continue;
+        }
+        const std::string target_str = target.string();
+        const bool is_nv_dev = any_nvidia_awake && target_str.starts_with("/dev/nvidia");
+        const bool is_drm_dev = awake_dgpu_drm_paths.contains(target_str);
+        if (!is_nv_dev && !is_drm_dev) {
+          continue;
+        }
+        if (!seen_pid_dev.emplace(pid, target_str).second) {
+          continue;
+        }
+        if (const auto idx_it = pid_to_idx.find(pid); idx_it != pid_to_idx.end()) {
+          gpu.blockers[idx_it->second].device += ", " + target_str;
+        } else {
+          const std::string proc_name =
+              read_sysfs_file(p_it->path() / "comm").value_or("pid-" + pid_str);
+          pid_to_idx.emplace(pid, gpu.blockers.size());
+          gpu.blockers.push_back(GpuProcessBlocker{pid, proc_name, target_str});
+        }
+      }
+    }
   }
 
   if (gpu.hybrid_mode.has_value()) {
@@ -891,17 +1140,55 @@ FanTelemetry SysfsBackend::read_thermals() const {
       }
     }
 
+    const bool legion_fan_hwmon = is_legion_hwmon_name(name);
     for (int idx = 1; idx <= 8; ++idx) {
       const fs::path fan_path = entry / std::format("fan{}_input", idx);
       if (const auto raw = read_sysfs_file(fan_path)) {
         if (const auto rpm = parse_ll(*raw)) {
-          std::string label = read_sysfs_file(entry / std::format("fan{}_label", idx))
-                                  .value_or(std::format("Fan {}", idx));
-          out.fans.push_back(FanReading{
-              name,
-              std::move(label),
-              static_cast<int>(*rpm),
-          });
+          std::string label;
+          if (const auto lbl = read_sysfs_file(entry / std::format("fan{}_label", idx));
+              lbl && !lbl->empty()) {
+            label = *lbl;
+          } else if (legion_fan_hwmon) {
+            switch (idx) {
+              case 1:
+                label = "CPU Fan";
+                break;
+              case 2:
+                label = "GPU Fan";
+                break;
+              case 3:
+              case 4:
+                label = "System/PCH Fan";
+                break;
+              default:
+                label = std::format("Fan {}", idx);
+                break;
+            }
+          } else {
+            label = std::format("Fan {}", idx);
+          }
+
+          FanReading reading;
+          reading.hwmon_name = name;
+          reading.label = std::move(label);
+          reading.rpm = static_cast<int>(*rpm);
+          if (const auto rmin = read_sysfs_file(entry / std::format("fan{}_min", idx))) {
+            if (const auto v = parse_ll(*rmin)) {
+              reading.min_rpm = static_cast<int>(*v);
+            }
+          }
+          if (const auto rmax = read_sysfs_file(entry / std::format("fan{}_max", idx))) {
+            if (const auto v = parse_ll(*rmax)) {
+              reading.max_rpm = static_cast<int>(*v);
+            }
+          }
+          if (const auto rtarget = read_sysfs_file(entry / std::format("fan{}_target", idx))) {
+            if (const auto v = parse_ll(*rtarget)) {
+              reading.target_rpm = static_cast<int>(*v);
+            }
+          }
+          out.fans.push_back(std::move(reading));
         }
       }
     }
@@ -1008,6 +1295,136 @@ std::expected<void, std::string> SysfsBackend::set_fan_curve(
   return std::unexpected("custom fan curve sysfs interface not found");
 }
 
+std::optional<fs::path> SysfsBackend::find_power_limit_attr_dir(std::string_view attr) const {
+  if (!is_valid_power_limit_attr_name(attr)) {
+    return std::nullopt;
+  }
+  const fs::path fw_root = sysfs_root_ / "class/firmware-attributes";
+  std::error_code ec;
+  for (const auto& entry : sorted_entries(fw_root)) {
+    if (!is_lenovo_wmi_fw_attr_dir(entry.filename().string())) {
+      continue;
+    }
+    const fs::path attr_dir = entry / "attributes" / attr;
+    if (fs::exists(attr_dir, ec) && fs::is_directory(attr_dir, ec)) {
+      return attr_dir;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<PowerLimitAttribute> SysfsBackend::read_power_limits() const {
+  std::vector<PowerLimitAttribute> out;
+  const fs::path fw_root = sysfs_root_ / "class/firmware-attributes";
+  std::error_code ec;
+  for (const auto& entry : sorted_entries(fw_root)) {
+    const std::string source_name = entry.filename().string();
+    if (!is_lenovo_wmi_fw_attr_dir(source_name)) {
+      continue;
+    }
+    const fs::path attrs_dir = entry / "attributes";
+    for (const auto& attr_entry : sorted_entries(attrs_dir)) {
+      if (!fs::is_directory(attr_entry, ec)) {
+        continue;
+      }
+      const std::string attr_name = attr_entry.filename().string();
+      if (!is_valid_power_limit_attr_name(attr_name)) {
+        continue;
+      }
+      if (const auto type_val = read_sysfs_file(attr_entry / "type")) {
+        if (to_lower_copy(*type_val) != "integer") {
+          continue;
+        }
+      }
+      const auto cur_raw = read_sysfs_file(attr_entry / "current_value");
+      const auto min_raw = read_sysfs_file(attr_entry / "min_value");
+      const auto max_raw = read_sysfs_file(attr_entry / "max_value");
+      if (!cur_raw || !min_raw || !max_raw) {
+        continue;
+      }
+      const auto cur_v = parse_ll(*cur_raw);
+      const auto min_v = parse_ll(*min_raw);
+      const auto max_v = parse_ll(*max_raw);
+      if (!cur_v || !min_v || !max_v || *min_v > *max_v) {
+        continue;
+      }
+      const auto def_raw = read_sysfs_file(attr_entry / "default_value");
+      const auto def_v = def_raw ? parse_ll(*def_raw) : std::nullopt;
+      const auto step_raw = read_sysfs_file(attr_entry / "scalar_increment");
+      const auto step_v = step_raw ? parse_ll(*step_raw) : std::nullopt;
+
+      PowerLimitAttribute item;
+      item.name = attr_name;
+      item.display_name = read_sysfs_file(attr_entry / "display_name").value_or(attr_name);
+      item.source = source_name;
+      item.current_value = static_cast<int>(*cur_v);
+      item.default_value = static_cast<int>(def_v.value_or(*cur_v));
+      item.min_value = static_cast<int>(*min_v);
+      item.max_value = static_cast<int>(*max_v);
+      item.scalar_increment = static_cast<int>(std::max(1LL, step_v.value_or(1)));
+      out.push_back(std::move(item));
+    }
+  }
+  return out;
+}
+
+std::expected<void, std::string> SysfsBackend::set_power_limit(std::string_view attr,
+                                                               int value) const {
+  if (!is_valid_power_limit_attr_name(attr)) {
+    return std::unexpected(std::format("power limit attribute '{}' is not allowlisted", attr));
+  }
+  const auto attr_dir = find_power_limit_attr_dir(attr);
+  if (!attr_dir) {
+    return std::unexpected(std::format("power limit attribute '{}' not found", attr));
+  }
+  const auto min_raw = read_sysfs_file(*attr_dir / "min_value");
+  const auto max_raw = read_sysfs_file(*attr_dir / "max_value");
+  const auto min_v = min_raw ? parse_ll(*min_raw) : std::nullopt;
+  const auto max_v = max_raw ? parse_ll(*max_raw) : std::nullopt;
+  if (!min_v || !max_v) {
+    return std::unexpected(std::format("power limit bounds missing for '{}'", attr));
+  }
+  if (value < *min_v || value > *max_v) {
+    return std::unexpected(
+        std::format("value {} out of bounds [{}, {}] for '{}'", value, *min_v, *max_v, attr));
+  }
+  return write_sysfs_file(*attr_dir / "current_value", std::to_string(value));
+}
+
+PowerLedState SysfsBackend::read_power_led() const {
+  PowerLedState state;
+  const auto led_dir = find_power_led_dir();
+  if (!led_dir) {
+    return state;
+  }
+  state.available = true;
+  state.device_name = led_dir->filename().string();
+  if (const auto b = read_sysfs_file(*led_dir / "brightness")) {
+    state.brightness = static_cast<int>(parse_ll(*b).value_or(0));
+  }
+  if (const auto mb = read_sysfs_file(*led_dir / "max_brightness")) {
+    state.max_brightness = static_cast<int>(parse_ll(*mb).value_or(1));
+  }
+  return state;
+}
+
+std::expected<void, std::string> SysfsBackend::set_power_led(int value) const {
+  const auto led_dir = find_power_led_dir();
+  if (!led_dir) {
+    return std::unexpected("power button LED sysfs node not found");
+  }
+  int max_b = 1;
+  if (const auto mb = read_sysfs_file(*led_dir / "max_brightness")) {
+    if (const auto parsed = parse_ll(*mb); parsed && *parsed > 0) {
+      max_b = static_cast<int>(*parsed);
+    }
+  }
+  if (value < 0 || value > max_b) {
+    return std::unexpected(std::format("power LED brightness must be in range 0..{}", max_b));
+  }
+  return write_sysfs_file(*led_dir / "brightness", std::to_string(value));
+}
+
 SystemSnapshot SysfsBackend::read_snapshot() const {
   SystemSnapshot snap;
   const auto [mode, source] = read_power_mode();
@@ -1018,7 +1435,9 @@ SystemSnapshot SysfsBackend::read_snapshot() const {
   snap.switches = read_switches();
   snap.gpu = read_gpu_state();
   snap.keyboard = read_keyboard();
+  snap.power_led = read_power_led();
   snap.thermals = read_thermals();
+  snap.power_limits = read_power_limits();
   return snap;
 }
 

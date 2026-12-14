@@ -15,6 +15,7 @@ enum class PowerMode : std::uint8_t {
   Balanced = 1,
   Performance = 2,
   Custom = 3,
+  Extreme = 4,
   Unknown = 255
 };
 
@@ -46,6 +47,10 @@ struct BatteryTelemetry {
   std::optional<bool> conservation_mode;
   std::optional<bool> rapid_charge;
   std::optional<bool> ac_online;
+  std::optional<std::string> charge_type;
+  std::vector<std::string> available_charge_types;
+  std::optional<int> charge_start_threshold;
+  std::optional<int> charge_end_threshold;
 };
 
 struct HardwareSwitchesState {
@@ -63,7 +68,14 @@ struct GpuDeviceInfo {
   std::string device_id;
   std::string drm_card;
   std::string runtime_status;
+  std::string power_state{"unknown"};
   std::string driver_model;
+};
+
+struct GpuProcessBlocker {
+  int pid{0};
+  std::string name;
+  std::string device;
 };
 
 struct GpuState {
@@ -71,6 +83,7 @@ struct GpuState {
   std::optional<bool> gsync_enabled;
   std::string mode_summary{"Unknown"};
   std::vector<GpuDeviceInfo> devices;
+  std::vector<GpuProcessBlocker> blockers;
 };
 
 struct RgbColor {
@@ -98,6 +111,27 @@ struct FanReading {
   std::string hwmon_name;
   std::string label;
   int rpm{0};
+  std::optional<int> min_rpm;
+  std::optional<int> max_rpm;
+  std::optional<int> target_rpm;
+};
+
+struct PowerLimitAttribute {
+  std::string name;
+  std::string display_name;
+  std::string source;
+  int current_value{0};
+  int default_value{0};
+  int min_value{0};
+  int max_value{0};
+  int scalar_increment{1};
+};
+
+struct PowerLedState {
+  bool available{false};
+  std::string device_name;
+  int brightness{0};
+  int max_brightness{0};
 };
 
 struct FanCurvePoint {
@@ -121,7 +155,9 @@ struct SystemSnapshot {
   HardwareSwitchesState switches;
   GpuState gpu;
   KbdBacklightState keyboard;
+  PowerLedState power_led;
   FanTelemetry thermals;
+  std::vector<PowerLimitAttribute> power_limits;
 };
 
 struct AutomationProfile {
@@ -147,10 +183,13 @@ struct AutomationConfig {
 [[nodiscard]] std::optional<HardwareSwitch> parse_hardware_switch(std::string_view text) noexcept;
 
 [[nodiscard]] std::optional<bool> parse_on_off(std::string_view text) noexcept;
+[[nodiscard]] bool is_valid_power_limit_attr_name(std::string_view name) noexcept;
 [[nodiscard]] std::string json_escape(std::string_view input);
 [[nodiscard]] std::string to_json(const FanTelemetry& thermals);
+[[nodiscard]] std::string to_json(const std::vector<PowerLimitAttribute>& limits);
 [[nodiscard]] std::string to_json(const SystemSnapshot& snapshot);
 [[nodiscard]] std::string format_status_human(const SystemSnapshot& snapshot);
 [[nodiscard]] std::string format_fans_human(const FanTelemetry& thermals);
+[[nodiscard]] std::string format_power_limits_human(const std::vector<PowerLimitAttribute>& limits);
 
 }  // namespace llt

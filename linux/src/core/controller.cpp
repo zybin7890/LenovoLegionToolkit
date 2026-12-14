@@ -99,6 +99,10 @@ FanTelemetry LegionController::get_thermals() const {
   return sysfs_.read_thermals();
 }
 
+std::vector<PowerLimitAttribute> LegionController::get_power_limits() const {
+  return sysfs_.read_power_limits();
+}
+
 std::expected<std::string, std::string> LegionController::get_status_json() const {
   if (should_use_ipc()) {
     const auto resp = ipc_.send_raw("STATUS");
@@ -139,6 +143,26 @@ std::expected<std::string, std::string> LegionController::get_fans_json() const 
   return to_json(sysfs_.read_thermals());
 }
 
+std::expected<std::string, std::string> LegionController::get_power_limits_json() const {
+  if (should_use_ipc()) {
+    const auto resp = ipc_.send_raw("POWER");
+    if (!resp) {
+      if (env_nonempty("LLT_SOCKET_PATH")) {
+        return std::unexpected(resp.error());
+      }
+    } else {
+      if (const auto ok = check_ipc_ok(*resp); !ok) {
+        return std::unexpected(ok.error());
+      }
+      if (const auto inner = extract_json_object_field(*resp, "power")) {
+        return *inner;
+      }
+      return *resp;
+    }
+  }
+  return to_json(sysfs_.read_power_limits());
+}
+
 std::expected<void, std::string> LegionController::send_ipc_mutation(std::string_view cmd) const {
   const auto resp = ipc_.send_raw(cmd);
   if (!resp) {
@@ -166,6 +190,14 @@ std::expected<void, std::string> LegionController::set_rapid_charge(bool enabled
     return send_ipc_mutation(std::format("SET_RAPID_CHARGE {}", enabled ? "on" : "off"));
   }
   return sysfs_.set_rapid_charge(enabled);
+}
+
+std::expected<void, std::string> LegionController::set_charge_thresholds(int start_pct,
+                                                                         int end_pct) const {
+  if (should_use_ipc()) {
+    return send_ipc_mutation(std::format("SET_CHARGE_THRESHOLD {} {}", start_pct, end_pct));
+  }
+  return sysfs_.set_charge_thresholds(start_pct, end_pct);
 }
 
 std::expected<void, std::string> LegionController::set_hardware_switch(HardwareSwitch sw,
@@ -228,6 +260,21 @@ std::expected<void, std::string> LegionController::set_fan_curve(
     return send_ipc_mutation(std::format("SET_FAN_CURVE {} {}", fan_index, encoded));
   }
   return sysfs_.set_fan_curve(fan_index, points);
+}
+
+std::expected<void, std::string> LegionController::set_power_limit(std::string_view attr,
+                                                                   int value) const {
+  if (should_use_ipc()) {
+    return send_ipc_mutation(std::format("SET_POWER_LIMIT {} {}", attr, value));
+  }
+  return sysfs_.set_power_limit(attr, value);
+}
+
+std::expected<void, std::string> LegionController::set_power_led(int value) const {
+  if (should_use_ipc()) {
+    return send_ipc_mutation(std::format("SET_POWER_LED {}", value));
+  }
+  return sysfs_.set_power_led(value);
 }
 
 std::expected<void, std::string> LegionController::reload_daemon_config() const {

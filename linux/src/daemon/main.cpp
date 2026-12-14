@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -36,29 +37,60 @@ void apply_automation_profile(const llt::SysfsBackend& sysfs,
                               std::string_view label) {
   if (profile.power_mode.has_value()) {
     if (const auto res = sysfs.set_power_mode(*profile.power_mode); !res) {
-      std::cerr << std::format("[automation:{}] power_mode skipped: {}\n", label, res.error());
+      std::cerr << std::format("[automation:{}] power_mode skipped: {}\n", label, res.error())
+                << std::flush;
+    } else {
+      std::cout << std::format("[automation:{}] power_mode={} applied\n",
+                               label, llt::to_string(*profile.power_mode))
+                << std::flush;
     }
   }
   if (profile.kbd_brightness.has_value()) {
     if (const auto res = sysfs.set_kbd_brightness(*profile.kbd_brightness); !res) {
-      std::cerr << std::format("[automation:{}] kbd_brightness skipped: {}\n", label, res.error());
+      std::cerr << std::format("[automation:{}] kbd_brightness skipped: {}\n", label, res.error())
+                << std::flush;
+    } else {
+      std::cout << std::format("[automation:{}] kbd_brightness={} applied\n",
+                               label, *profile.kbd_brightness)
+                << std::flush;
     }
   }
   if (profile.overdrive.has_value()) {
     if (const auto res = sysfs.set_hardware_switch(llt::HardwareSwitch::Overdrive, *profile.overdrive);
         !res) {
-      std::cerr << std::format("[automation:{}] overdrive skipped: {}\n", label, res.error());
+      std::cerr << std::format("[automation:{}] overdrive skipped: {}\n", label, res.error())
+                << std::flush;
+    } else {
+      std::cout << std::format("[automation:{}] overdrive={} applied\n",
+                               label, *profile.overdrive ? "on" : "off")
+                << std::flush;
     }
   }
   if (profile.conservation_mode.has_value()) {
     if (const auto res = sysfs.set_conservation_mode(*profile.conservation_mode); !res) {
-      std::cerr << std::format("[automation:{}] conservation_mode skipped: {}\n", label, res.error());
+      std::cerr << std::format("[automation:{}] conservation_mode skipped: {}\n", label, res.error())
+                << std::flush;
+    } else {
+      std::cout << std::format("[automation:{}] conservation_mode={} applied\n",
+                               label, *profile.conservation_mode ? "on" : "off")
+                << std::flush;
     }
   }
 }
 
 void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::AutomationConfig& cfg,
-                   std::optional<bool>& last_ac) {
+                   int& last_ac, const llt::IpcAuthPolicy& auth_policy) {
+  std::optional<llt::IpcPeerCred> peer_cred;
+  struct ucred uc{};
+  socklen_t ulen = sizeof(uc);
+  if (::getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) == 0 && ulen == sizeof(uc)) {
+    peer_cred = llt::IpcPeerCred{
+        static_cast<std::uint32_t>(uc.pid),
+        static_cast<std::uint32_t>(uc.uid),
+        static_cast<std::uint32_t>(uc.gid),
+    };
+  }
+
   std::string line;
   char buf[1025];
   pollfd pfd{client_fd, POLLIN, 0};
@@ -80,11 +112,15 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
   const auto parsed = llt::parse_and_validate_ipc_request(line);
   if (!parsed) {
     response = std::format("{{\"ok\":false,\"error\":\"{}\"}}", llt::json_escape(parsed.error()));
+  } else if (llt::is_ipc_mutation(parsed->kind) &&
+             (!peer_cred.has_value() ||
+              !llt::is_peer_authorized_for_mutation(*peer_cred, auth_policy))) {
+    response = R"({"ok":false,"error":"permission denied: peer not authorized for hardware writes"})";
   } else {
     response = llt::execute_ipc_command(*parsed, sysfs);
     if (parsed->kind == llt::IpcCommandKind::ReloadConfig) {
       cfg = llt::load_automation_config();
-      last_ac.reset();
+      last_ac = -1;
     }
   }
   response.push_back('\n');
@@ -102,8 +138,13 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
 int run_self_test() {
   const auto bad1 = llt::parse_and_validate_ipc_request("SET_MODE ../../etc/passwd");
   const auto bad2 = llt::parse_and_validate_ipc_request("SET_SWITCH fn-lock on;id");
-  const auto good = llt::parse_and_validate_ipc_request("PING");
-  if (bad1.has_value() || bad2.has_value() || !good.has_value()) {
+  const auto bad3 = llt::parse_and_validate_ipc_request("SET_POWER_LIMIT unknown_attr 90");
+  const auto bad4 = llt::parse_and_validate_ipc_request("SET_POWER_LIMIT ../ppt_pl1_spl 90");
+  const auto good1 = llt::parse_and_validate_ipc_request("PING");
+  const auto good2 = llt::parse_and_validate_ipc_request("SET_MODE max-power");
+  const auto good3 = llt::parse_and_validate_ipc_request("SET_POWER_LIMIT ppt_pl1_spl 90");
+  if (bad1.has_value() || bad2.has_value() || bad3.has_value() || bad4.has_value() ||
+      !good1.has_value() || !good2.has_value() || !good3.has_value()) {
     std::cerr << "daemon self-test failed allowlist check\n";
     return 1;
   }
@@ -115,6 +156,8 @@ void print_usage() {
   std::cout << "Usage: legion-toolkitd [options]\n"
             << "  --socket <path>     Unix socket path (default /run/lenovo-legion-toolkit.sock)\n"
             << "  --no-automation     Disable AC plug/unplug automation loop\n"
+            << "  --auth-uid <uid>    Override authorized daemon UID for SO_PEERCRED checks\n"
+            << "  --no-group-auth     Require exact UID match (disallow group authorization)\n"
             << "  --foreground        Run in foreground (default)\n"
             << "  --self-test         Validate IPC security allowlist and exit\n"
             << "  --version           Print version\n"
@@ -126,6 +169,7 @@ void print_usage() {
 int main(int argc, char* argv[]) {
   fs::path socket_path = llt::default_socket_path();
   bool automation_allowed = true;
+  llt::IpcAuthPolicy auth_policy{static_cast<std::uint32_t>(::geteuid()), true};
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -142,6 +186,21 @@ int main(int argc, char* argv[]) {
     }
     if (arg == "--no-automation") {
       automation_allowed = false;
+      continue;
+    }
+    if (arg == "--no-group-auth") {
+      auth_policy.allow_group_members = false;
+      continue;
+    }
+    if (arg == "--auth-uid" && i + 1 < argc) {
+      const std::string_view uid_sv(argv[++i]);
+      std::uint32_t uid_val = 0;
+      const auto [ptr, ec] = std::from_chars(uid_sv.data(), uid_sv.data() + uid_sv.size(), uid_val);
+      if (ec != std::errc{} || ptr != uid_sv.data() + uid_sv.size()) {
+        std::cerr << "Invalid --auth-uid value: " << uid_sv << "\n";
+        return 2;
+      }
+      auth_policy.daemon_uid = uid_val;
       continue;
     }
     if (arg == "--foreground") {
@@ -198,14 +257,14 @@ int main(int argc, char* argv[]) {
 
   const llt::SysfsBackend sysfs;
   llt::AutomationConfig cfg = llt::load_automation_config();
-  std::optional<bool> last_ac = std::nullopt;
+  int last_ac = -1;
   auto last_auto_check = std::chrono::steady_clock::now();
 
   if (automation_allowed && cfg.enabled) {
-    last_ac = sysfs.read_ac_online();
-    if (last_ac.has_value()) {
-      apply_automation_profile(sysfs, *last_ac ? cfg.on_ac : cfg.on_battery,
-                               *last_ac ? "on_ac" : "on_battery");
+    if (const auto init_ac = sysfs.read_ac_online()) {
+      last_ac = *init_ac ? 1 : 0;
+      apply_automation_profile(sysfs, *init_ac ? cfg.on_ac : cfg.on_battery,
+                               *init_ac ? "on_ac" : "on_battery");
     }
   }
 
@@ -215,7 +274,7 @@ int main(int argc, char* argv[]) {
     if (pr > 0 && (pfd.revents & POLLIN)) {
       const int client_fd = ::accept(listen_fd, nullptr, nullptr);
       if (client_fd >= 0) {
-        handle_client(client_fd, sysfs, cfg, last_ac);
+        handle_client(client_fd, sysfs, cfg, last_ac, auth_policy);
         ::close(client_fd);
       }
     } else if (pr < 0 && errno != EINTR) {
@@ -228,11 +287,10 @@ int main(int argc, char* argv[]) {
           std::chrono::duration_cast<std::chrono::milliseconds>(now - last_auto_check).count();
       if (elapsed_ms >= cfg.poll_interval_ms) {
         last_auto_check = now;
-        const auto cur_ac = sysfs.read_ac_online();
-        if (cur_ac.has_value()) {
-          const bool changed = !last_ac.has_value() || (*cur_ac != *last_ac);
-          if (changed) {
-            last_ac = *cur_ac;
+        if (const auto cur_ac = sysfs.read_ac_online()) {
+          const int cur_state = *cur_ac ? 1 : 0;
+          if (last_ac != cur_state) {
+            last_ac = cur_state;
             apply_automation_profile(sysfs, *cur_ac ? cfg.on_ac : cfg.on_battery,
                                      *cur_ac ? "on_ac" : "on_battery");
           }

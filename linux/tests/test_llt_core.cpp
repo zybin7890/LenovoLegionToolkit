@@ -6,7 +6,9 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <sys/stat.h>
 
 int main() {
   llt_test::SyntheticLegionEnv env("core");
@@ -109,6 +111,137 @@ int main() {
   LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_KBD 300").has_value());
   LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_FAN_CURVE 3 50:2000").has_value());
   LLT_CHECK(!llt::parse_and_validate_ipc_request(std::string(1500, 'A')).has_value());
+  LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_POWER_LIMIT unknown_attr 100").has_value());
+  LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_POWER_LIMIT ../ppt_pl1_spl 100").has_value());
+  LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_CHARGE_THRESHOLD 85 80").has_value());
+
+  // 6. v1.1.0 Linux 7.0 / Lenovo Y9000P features
+  {
+    llt_test::SyntheticLegionEnv env7("linux7");
+    namespace fs = std::filesystem;
+
+    // 6a. PowerMode::Extreme (max-power)
+    llt_test::write_text(env7.sysfs / "firmware/acpi/platform_profile_choices",
+                         "low-power balanced performance max-power custom\n");
+    llt_test::write_text(env7.sysfs / "firmware/acpi/platform_profile", "max-power\n");
+
+    // 6b. lenovo_wmi_other hwmon (replace legion_hwmon) + firmware-attributes power limits
+    fs::remove_all(env7.sysfs / "class/hwmon/hwmon0");
+    const fs::path hw_wmi = env7.sysfs / "class/hwmon/hwmon6";
+    llt_test::write_text(hw_wmi / "name", "lenovo_wmi_other\n");
+    llt_test::write_text(hw_wmi / "fan1_input", "2400\n");
+    llt_test::write_text(hw_wmi / "fan1_min", "1600\n");
+    llt_test::write_text(hw_wmi / "fan1_max", "5200\n");
+    llt_test::write_text(hw_wmi / "fan1_target", "2500\n");
+    llt_test::write_text(hw_wmi / "fan2_input", "2300\n");
+    llt_test::write_text(hw_wmi / "fan4_input", "1800\n");
+
+    const fs::path fw_attrs = env7.sysfs / "class/firmware-attributes/lenovo-wmi-other-0/attributes";
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/current_value", "90\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/default_value", "90\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/min_value", "50\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/max_value", "165\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/scalar_increment", "1\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/display_name", "Set the CPU sustained power limit\n");
+    llt_test::write_text(fw_attrs / "ppt_pl1_spl/type", "integer\n");
+
+    llt_test::write_text(fw_attrs / "ppt_pl2_sppt/current_value", "125\n");
+    llt_test::write_text(fw_attrs / "ppt_pl2_sppt/min_value", "60\n");
+    llt_test::write_text(fw_attrs / "ppt_pl2_sppt/max_value", "210\n");
+    llt_test::write_text(fw_attrs / "ppt_pl2_sppt/type", "integer\n");
+
+    // 6c. BAT0 charge_types & thresholds (without ideapad conservation_mode/rapid_charge)
+    fs::remove(env7.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode");
+    fs::remove(env7.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/rapid_charge");
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_types",
+                         "Fast [Standard] Long_Life\n");
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_control_start_threshold", "40\n");
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_control_end_threshold", "60\n");
+
+    // 6d. Suspended dGPU with active proc fd -> must NOT report blockers when suspended
+    llt_test::write_text(env7.sysfs / "bus/pci/devices/0000:01:00.0/power_state", "D3hot\n");
+    fs::create_directories(env7.sysfs / "class/drm/renderD129");
+    fs::create_symlink("../../../bus/pci/devices/0000:01:00.0",
+                       env7.sysfs / "class/drm/renderD129/device");
+    llt_test::write_text(env7.procfs / "1234/comm", "cuda-worker\n");
+    fs::create_directories(env7.procfs / "1234/fd");
+    fs::create_symlink("/dev/nvidia0", env7.procfs / "1234/fd/3");
+
+    const llt::SysfsBackend b7(env7.sysfs, env7.procfs);
+    const auto s7 = b7.read_snapshot();
+    LLT_CHECK(s7.power_mode == llt::PowerMode::Extreme);
+    LLT_CHECK(llt::parse_power_mode("extreme") == llt::PowerMode::Extreme);
+    LLT_CHECK(llt::parse_power_mode("max-power") == llt::PowerMode::Extreme);
+    LLT_CHECK(b7.set_power_mode(llt::PowerMode::Quiet).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "firmware/acpi/platform_profile") == "low-power");
+    LLT_CHECK(b7.set_power_mode(llt::PowerMode::Extreme).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "firmware/acpi/platform_profile") == "max-power");
+
+    // Verify lenovo_wmi_other fans
+    LLT_CHECK(s7.thermals.fans.size() == 3);
+    LLT_CHECK(s7.thermals.fans[0].label == "CPU Fan");
+    LLT_CHECK(s7.thermals.fans[0].min_rpm == 1600);
+    LLT_CHECK(s7.thermals.fans[0].max_rpm == 5200);
+    LLT_CHECK(s7.thermals.fans[0].target_rpm == 2500);
+    LLT_CHECK(s7.thermals.fans[1].label == "GPU Fan");
+    LLT_CHECK(s7.thermals.fans[2].label == "System/PCH Fan");
+    LLT_CHECK(!s7.thermals.supports_custom_curve);
+
+    // Verify power limits read + validated write
+    LLT_CHECK(s7.power_limits.size() == 2);
+    LLT_CHECK(s7.power_limits[0].name == "ppt_pl1_spl");
+    LLT_CHECK(s7.power_limits[0].current_value == 90);
+    LLT_CHECK(b7.set_power_limit("ppt_pl1_spl", 110).has_value());
+    LLT_CHECK(llt_test::read_text(fw_attrs / "ppt_pl1_spl/current_value") == "110");
+    LLT_CHECK(!b7.set_power_limit("ppt_pl1_spl", 40).has_value());
+    LLT_CHECK(!b7.set_power_limit("ppt_pl1_spl", 200).has_value());
+    LLT_CHECK(!b7.set_power_limit("evil_attr", 100).has_value());
+
+    // Verify battery charge_types & thresholds
+    LLT_CHECK(s7.battery.charge_type == "Standard");
+    LLT_CHECK(s7.battery.conservation_mode == false);
+    LLT_CHECK(s7.battery.rapid_charge == false);
+    LLT_CHECK(s7.battery.charge_start_threshold == 40);
+    LLT_CHECK(s7.battery.charge_end_threshold == 60);
+    LLT_CHECK(b7.set_rapid_charge(true).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_types") == "Fast");
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_types",
+                         "[Fast] Standard Long_Life\n");
+    LLT_CHECK(b7.read_battery().rapid_charge == true);
+    LLT_CHECK(b7.set_conservation_mode(true).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_types") == "Long_Life");
+    llt_test::write_text(env7.sysfs / "class/power_supply/BAT0/charge_types",
+                         "Fast Standard [Long_Life]\n");
+    LLT_CHECK(b7.read_battery().conservation_mode == true);
+    LLT_CHECK(b7.set_charge_thresholds(75, 80).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_control_start_threshold") == "75");
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "class/power_supply/BAT0/charge_control_end_threshold") == "80");
+    LLT_CHECK(!b7.set_charge_thresholds(80, 80).has_value());
+
+    // Verify sleep-safe dGPU + blockers when awake + unreadable PID graceful skip
+    LLT_CHECK(s7.gpu.devices[0].power_state == "D3hot");
+    LLT_CHECK(s7.gpu.blockers.empty());
+    llt_test::write_text(env7.sysfs / "bus/pci/devices/0000:01:00.0/power/runtime_status", "active\n");
+    llt_test::write_text(env7.sysfs / "bus/pci/devices/0000:01:00.0/power_state", "D0\n");
+    llt_test::write_text(env7.procfs / "2345/comm", "render-app\n");
+    fs::create_directories(env7.procfs / "2345/fd");
+    fs::create_symlink("/dev/dri/renderD129", env7.procfs / "2345/fd/4");
+    const fs::path unreadable_fd = env7.procfs / "9999/fd";
+    fs::create_directories(unreadable_fd);
+    ::chmod(unreadable_fd.c_str(), 0000);
+    const auto g_awake = b7.read_gpu_state();
+    ::chmod(unreadable_fd.c_str(), 0755);
+    LLT_CHECK(g_awake.blockers.size() == 2);
+
+    // Power LED gating & control
+    LLT_CHECK(!s7.power_led.available);
+    LLT_CHECK(!b7.set_power_led(1).has_value());
+    llt_test::write_text(env7.sysfs / "class/leds/platform::power/brightness", "0\n");
+    llt_test::write_text(env7.sysfs / "class/leds/platform::power/max_brightness", "1\n");
+    LLT_CHECK(b7.read_power_led().available);
+    LLT_CHECK(b7.set_power_led(1).has_value());
+    LLT_CHECK(llt_test::read_text(env7.sysfs / "class/leds/platform::power/brightness") == "1");
+  }
 
   std::cout << "test_llt_core passed\n";
   return 0;

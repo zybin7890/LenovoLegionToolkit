@@ -47,6 +47,8 @@ install -m 0644 "${SRC_DIR}/packaging/pixmaps/lenovo-legion-toolkit.png" \
   "${STAGE_DIR}/usr/share/pixmaps/lenovo-legion-toolkit.png"
 install -m 0644 "${SRC_DIR}/packaging/doc/LICENSE" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/LICENSE"
+install -m 0644 "${SRC_DIR}/packaging/doc/copyright" \
+  "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/copyright"
 install -m 0644 "${SRC_DIR}/packaging/doc/README.md" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/README.md"
 
@@ -80,20 +82,21 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 1.0.0-1
+Version: 1.1.0-1
 Section: utils
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
 Depends: ${DEPENDS_LINE}
 Maintainer: Lenovo Legion Toolkit Linux Contributors <noreply@example.org>
-Homepage: https://github.com/BartoszCichecki/LenovoLegionToolkit
+Homepage: https://github.com/zybin7890/LenovoLegionToolkit
 Description: Native C++26 Linux control toolkit for Lenovo Legion laptops
  Provides a privileged sysfs/ACPI hardware daemon (legion-toolkitd),
  full-featured CLI (legion-toolkit-cli / llt), and dark-themed GTK3
- desktop dashboard (legion-toolkit) for thermal modes, battery
- conservation/rapid-charge, hardware switches, 4-zone RGB keyboard
- lighting, hwmon fan monitoring/curves, and AC power automation.
+ desktop dashboard (legion-toolkit) for thermal modes (including Extreme),
+ mainline lenovo-wmi-other hwmon & custom power limits, battery
+ charge_types/thresholds, hardware switches, 4-zone RGB keyboard
+ lighting, sleep-safe dGPU state/blockers, and AC power automation.
 EOF
 chmod 0644 "${STAGE_DIR}/DEBIAN/control"
 
@@ -107,6 +110,9 @@ cat > "${STAGE_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
+  if ! getent group legion >/dev/null 2>&1; then
+    groupadd -r legion || true
+  fi
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     systemctl enable lenovo-legion-toolkit.service >/dev/null 2>&1 || true
@@ -148,6 +154,8 @@ fi
 exit 0
 EOF
 chmod 0755 "${STAGE_DIR}/DEBIAN/postrm"
+
+find "${STAGE_DIR}" -type d -exec chmod 0755 {} +
 
 (
   cd "${STAGE_DIR}"

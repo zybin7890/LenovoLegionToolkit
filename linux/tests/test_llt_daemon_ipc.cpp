@@ -15,11 +15,27 @@ namespace fs = std::filesystem;
 
 namespace {
 
-pid_t spawn_daemon(const fs::path& sock_path, const fs::path& sysfs, const fs::path& procfs,
-                   const fs::path& cfg_path) {
+struct SpawnedDaemon {
+  pid_t pid{-1};
+  int out_fd{-1};
+  int err_fd{-1};
+};
+
+SpawnedDaemon spawn_daemon(const fs::path& sock_path, const fs::path& sysfs,
+                           const fs::path& procfs, const fs::path& cfg_path) {
+  int out_pipe[2]{};
+  int err_pipe[2]{};
+  LLT_CHECK(::pipe(out_pipe) == 0);
+  LLT_CHECK(::pipe(err_pipe) == 0);
   const pid_t pid = ::fork();
   LLT_CHECK(pid >= 0);
   if (pid == 0) {
+    ::close(out_pipe[0]);
+    ::close(err_pipe[0]);
+    ::dup2(out_pipe[1], STDOUT_FILENO);
+    ::dup2(err_pipe[1], STDERR_FILENO);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
     ::setenv("LLT_SYSFS_ROOT", sysfs.c_str(), 1);
     ::setenv("LLT_PROC_ROOT", procfs.c_str(), 1);
     ::setenv("LLT_SOCKET_PATH", sock_path.c_str(), 1);
@@ -27,13 +43,39 @@ pid_t spawn_daemon(const fs::path& sock_path, const fs::path& sysfs, const fs::p
     ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--socket", sock_path.c_str(), nullptr);
     ::_exit(127);
   }
-  return pid;
+  ::close(out_pipe[1]);
+  ::close(err_pipe[1]);
+  return SpawnedDaemon{pid, out_pipe[0], err_pipe[0]};
+}
+
+std::string drain_fd(int fd) {
+  std::string out;
+  char buf[1024];
+  while (true) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n <= 0) {
+      break;
+    }
+    out.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return out;
 }
 
 }  // namespace
 
 int main() {
   llt_test::SyntheticLegionEnv env("daemon_ipc");
+  llt_test::write_text(env.sysfs / "firmware/acpi/platform_profile_choices",
+                       "low-power balanced performance max-power custom\n");
+  const fs::path fw_attr = env.sysfs / "class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl1_spl";
+  llt_test::write_text(fw_attr / "current_value", "90\n");
+  llt_test::write_text(fw_attr / "min_value", "50\n");
+  llt_test::write_text(fw_attr / "max_value", "165\n");
+  llt_test::write_text(fw_attr / "type", "integer\n");
+  llt_test::write_text(env.sysfs / "class/power_supply/BAT0/charge_control_start_threshold", "40\n");
+  llt_test::write_text(env.sysfs / "class/power_supply/BAT0/charge_control_end_threshold", "60\n");
+
   const fs::path sock_path = env.root / "llt.sock";
   const fs::path cfg_path = env.root / "auto.ini";
 
@@ -42,11 +84,20 @@ int main() {
   cfg.poll_interval_ms = 250;
   cfg.on_ac.power_mode = llt::PowerMode::Performance;
   cfg.on_ac.kbd_brightness = 2;
+  // conservation_mode is on ideapad_acpi, while rapid/overdrive works; remove conservation_mode temporarily
+  //? No, keep overdrive=true and remove overdrive? Earlier test checks SET_SWITCH overdrive on!
+  // Instead test failure logging by setting conservation_mode on battery after removing conservation_mode,
+  // or keep on_ac clean and verify [automation:on_ac] applied logs! Let's verify both applied AND skipped:
+  // Put camera_power or remove conservation_mode? Wait: we test SET_CONSERVATION on in line 77!
+  // Let's test automation post-success logging on on_ac (applied) and check skipped in a second quick run or via on_battery conservation_mode?
+  // Wait: if we test SET_CONSERVATION on in line 77, we can't delete conservation_mode before line 77.
+  // So let's keep conservation_mode intact for the main daemon run, verify applied logs, AND run a quick second daemon instance without conservation_mode to verify skipped-only logging!
   cfg.on_battery.power_mode = llt::PowerMode::Quiet;
   cfg.on_battery.kbd_brightness = 0;
   LLT_CHECK(llt::save_automation_config(cfg, cfg_path).has_value());
 
-  const pid_t pid = spawn_daemon(sock_path, env.sysfs, env.procfs, cfg_path);
+  const auto spawned = spawn_daemon(sock_path, env.sysfs, env.procfs, cfg_path);
+  const pid_t pid = spawned.pid;
   const llt::IpcClient client(sock_path);
 
   bool ready = false;
@@ -89,7 +140,21 @@ int main() {
   LLT_CHECK(client.send_raw("SET_FAN_CURVE 1 40:1600,75:3900")->find("\"ok\":true") != std::string::npos);
   LLT_CHECK(llt_test::read_text(env.sysfs / "class/hwmon/hwmon0/fan1_curve") == "40:1600 75:3900");
 
-  // Negative security tests over real Unix socket
+  // v1.1.0 IPC commands: Extreme (max-power), POWER, SET_POWER_LIMIT, SET_CHARGE_THRESHOLD
+  LLT_CHECK(client.send_raw("SET_MODE max-power")->find("\"power_mode\":\"extreme\"") != std::string::npos);
+  LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "max-power");
+
+  const auto pwr = client.send_raw("POWER");
+  LLT_CHECK(pwr.has_value() && pwr->find("\"ppt_pl1_spl\"") != std::string::npos);
+
+  LLT_CHECK(client.send_raw("SET_POWER_LIMIT ppt_pl1_spl 115")->find("\"ok\":true") != std::string::npos);
+  LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == "115");
+
+  LLT_CHECK(client.send_raw("SET_CHARGE_THRESHOLD 75 80")->find("\"ok\":true") != std::string::npos);
+  LLT_CHECK(llt_test::read_text(env.sysfs / "class/power_supply/BAT0/charge_control_start_threshold") == "75");
+  LLT_CHECK(llt_test::read_text(env.sysfs / "class/power_supply/BAT0/charge_control_end_threshold") == "80");
+
+  // Negative security & bounds tests over real Unix socket
   const auto neg1 = client.send_raw("SET_MODE ../../etc/shadow");
   LLT_CHECK(neg1.has_value() && neg1->find("\"ok\":false") != std::string::npos);
 
@@ -99,11 +164,20 @@ int main() {
   const auto neg3 = client.send_raw("UNKNOWN_CMD foo");
   LLT_CHECK(neg3.has_value() && neg3->find("\"ok\":false") != std::string::npos);
 
+  const auto neg4 = client.send_raw("SET_POWER_LIMIT ppt_pl1_spl 999");
+  LLT_CHECK(neg4.has_value() && neg4->find("\"ok\":false") != std::string::npos);
+
+  const auto neg5 = client.send_raw("SET_POWER_LIMIT invalid_attr 90");
+  LLT_CHECK(neg5.has_value() && neg5->find("\"ok\":false") != std::string::npos);
+
+  const auto neg6 = client.send_raw("SET_CHARGE_THRESHOLD 85 80");
+  LLT_CHECK(neg6.has_value() && neg6->find("\"ok\":false") != std::string::npos);
+
   // Trigger AC unplug automation (1 -> 0)
   llt_test::write_text(env.sysfs / "class/power_supply/AC/online", "0\n");
   bool switched_to_quiet = false;
   for (int i = 0; i < 20; ++i) {
-    if (llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "quiet") {
+    if (llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "low-power") {
       switched_to_quiet = true;
       break;
     }
@@ -117,6 +191,81 @@ int main() {
   ::waitpid(pid, &status, 0);
   LLT_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   LLT_CHECK(!fs::exists(sock_path));
+
+  const std::string out_logs = drain_fd(spawned.out_fd);
+  const std::string err_logs = drain_fd(spawned.err_fd);
+  LLT_CHECK(out_logs.find("[automation:on_ac] power_mode=performance applied") != std::string::npos);
+  LLT_CHECK(out_logs.find("[automation:on_battery] power_mode=quiet applied") != std::string::npos);
+  LLT_CHECK(err_logs.find("skipped") == std::string::npos);
+
+  // Verify post-success logging does NOT log "applied" when a sysfs write fails
+  fs::remove(env.sysfs / "devices/platform/legion_laptop/overdrive");
+  cfg.on_ac.overdrive = true;
+  LLT_CHECK(llt::save_automation_config(cfg, cfg_path).has_value());
+  llt_test::write_text(env.sysfs / "class/power_supply/AC/online", "1\n");
+  const auto spawned2 = spawn_daemon(sock_path, env.sysfs, env.procfs, cfg_path);
+  bool ready2 = false;
+  for (int i = 0; i < 40; ++i) {
+    if (client.is_daemon_reachable()) {
+      ready2 = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  LLT_CHECK(ready2);
+  ::kill(spawned2.pid, SIGTERM);
+  ::waitpid(spawned2.pid, &status, 0);
+  const std::string out2 = drain_fd(spawned2.out_fd);
+  const std::string err2 = drain_fd(spawned2.err_fd);
+  LLT_CHECK(out2.find("overdrive=on applied") == std::string::npos);
+  LLT_CHECK(err2.find("[automation:on_ac] overdrive skipped:") != std::string::npos);
+
+  // SO_PEERCRED authorization check: unauthorized peer can read GET, must be rejected on SET_*
+  LLT_CHECK(!llt::is_peer_authorized_for_mutation(
+      llt::IpcPeerCred{123, 1000, 1000}, llt::IpcAuthPolicy{0, false}));
+  LLT_CHECK(llt::is_peer_authorized_for_mutation(
+      llt::IpcPeerCred{123, 0, 0}, llt::IpcAuthPolicy{0, false}));
+  {
+    const fs::path auth_sock = env.root / "llt_auth.sock";
+    const pid_t apid = ::fork();
+    LLT_CHECK(apid >= 0);
+    if (apid == 0) {
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::setenv("LLT_SOCKET_PATH", auth_sock.c_str(), 1);
+      ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--no-automation", "--auth-uid", "0",
+              "--no-group-auth", "--socket", auth_sock.c_str(), nullptr);
+      ::_exit(127);
+    }
+    const llt::IpcClient aclient(auth_sock);
+    bool aready = false;
+    for (int i = 0; i < 40; ++i) {
+      if (aclient.is_daemon_reachable()) {
+        aready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(aready);
+    // Read-only commands still succeed
+    LLT_CHECK(aclient.send_raw("STATUS")->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("POWER")->find("\"ok\":true") != std::string::npos);
+    // Mutating commands from unauthorized UID must be rejected without modifying sysfs
+    const std::string before_pl1 = llt_test::read_text(fw_attr / "current_value");
+    const auto deny_pl = aclient.send_raw("SET_POWER_LIMIT ppt_pl1_spl 130");
+    LLT_CHECK(deny_pl.has_value() && deny_pl->find("\"ok\":false") != std::string::npos);
+    LLT_CHECK(deny_pl->find("permission denied") != std::string::npos);
+    LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == before_pl1);
+
+    const auto deny_mode = aclient.send_raw("SET_MODE extreme");
+    LLT_CHECK(deny_mode.has_value() && deny_mode->find("\"ok\":false") != std::string::npos);
+
+    const auto deny_thresh = aclient.send_raw("SET_CHARGE_THRESHOLD 50 70");
+    LLT_CHECK(deny_thresh.has_value() && deny_thresh->find("\"ok\":false") != std::string::npos);
+
+    ::kill(apid, SIGTERM);
+    ::waitpid(apid, &status, 0);
+  }
 
   std::cout << "test_llt_daemon_ipc passed\n";
   return 0;

@@ -14,24 +14,30 @@ void print_usage() {
   std::cout
       << "Lenovo Legion Toolkit CLI (C++26)\n"
       << "Usage: legion-toolkit-cli <command> [args]\n"
-      << "  --version                                  Print version\n"
-      << "  --self-test                                Run built-in self-test\n"
-      << "  status [--json]                            Show full system telemetry\n"
-      << "  mode [quiet|balanced|performance|custom]   Get or set thermal/power mode\n"
-      << "  battery [conservation on|off | rapid-charge on|off]\n"
+      << "  --version                                         Print version\n"
+      << "  --self-test                                       Run built-in self-test\n"
+      << "  status [--json]                                   Show full system telemetry\n"
+      << "  mode [quiet|balanced|performance|extreme|custom]  Get or set thermal/power mode\n"
+      << "  power [--json]                                    Show custom power limits\n"
+      << "  power set <attr> <value>                          Set firmware power limit\n"
+      << "  battery [conservation on|off | rapid-charge on|off | threshold <start> <end>]\n"
       << "  set <fn-lock|touchpad|camera|usb-charging|overdrive> <on|off>\n"
-      << "  kbd [off|low|high|0..255]                  Get or set keyboard backlight\n"
-      << "  kbd rgb <z0> <z1> <z2> <z3>                Set 4-zone RRGGBB hex colors\n"
-      << "  fans [--json]                              Show temperatures, fan RPMs, curves\n";
+      << "  kbd [off|low|high|0..255]                         Get or set keyboard backlight\n"
+      << "  kbd rgb <z0> <z1> <z2> <z3>                       Set 4-zone RRGGBB hex colors\n"
+      << "  fans [--json]                                     Show temperatures, fan RPMs, curves\n";
 }
 
-std::optional<int> parse_u8(std::string_view sv) {
+std::optional<int> parse_int_range(std::string_view sv, int min_v, int max_v) {
   int val = 0;
   const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
-  if (ec != std::errc{} || ptr != sv.data() + sv.size() || val < 0 || val > 255) {
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || val < min_v || val > max_v) {
     return std::nullopt;
   }
   return val;
+}
+
+std::optional<int> parse_u8(std::string_view sv) {
+  return parse_int_range(sv, 0, 255);
 }
 
 std::optional<llt::RgbColor> parse_hex_color(std::string_view sv) {
@@ -55,8 +61,12 @@ std::optional<llt::RgbColor> parse_hex_color(std::string_view sv) {
 
 int run_self_test() {
   const auto r1 = llt::parse_and_validate_ipc_request("SET_MODE performance");
-  const auto r2 = llt::parse_and_validate_ipc_request("SET_MODE ../evil");
-  if (!r1.has_value() || r2.has_value()) {
+  const auto r2 = llt::parse_and_validate_ipc_request("SET_MODE max-power");
+  const auto r3 = llt::parse_and_validate_ipc_request("SET_POWER_LIMIT ppt_pl1_spl 90");
+  const auto bad1 = llt::parse_and_validate_ipc_request("SET_MODE ../evil");
+  const auto bad2 = llt::parse_and_validate_ipc_request("SET_POWER_LIMIT ../evil 90");
+  if (!r1.has_value() || !r2.has_value() || !r3.has_value() ||
+      bad1.has_value() || bad2.has_value()) {
     std::cerr << "CLI self-test failed IPC parser validation\n";
     return 1;
   }
@@ -132,7 +142,8 @@ int main(int argc, char* argv[]) {
     }
     const auto mode = llt::parse_power_mode(argv[2]);
     if (!mode || *mode == llt::PowerMode::Unknown) {
-      std::cerr << "Invalid mode '" << argv[2] << "'. Expected: quiet|balanced|performance|custom\n";
+      std::cerr << "Invalid mode '" << argv[2]
+                << "'. Expected: quiet|balanced|performance|extreme|custom\n";
       return 2;
     }
     if (const auto res = ctrl.set_power_mode(*mode); !res) {
@@ -143,24 +154,82 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
+  if (cmd == "power") {
+    if (argc == 2) {
+      std::cout << llt::format_power_limits_human(ctrl.get_power_limits());
+      return 0;
+    }
+    const std::string_view sub(argv[2]);
+    if (argc == 3 && sub == "--json") {
+      const auto res = ctrl.get_power_limits_json();
+      if (!res) {
+        std::cerr << "Error: " << res.error() << "\n";
+        return 1;
+      }
+      std::cout << *res << "\n";
+      return 0;
+    }
+    if (sub == "set" && argc == 5) {
+      const std::string_view attr(argv[3]);
+      if (!llt::is_valid_power_limit_attr_name(attr)) {
+        std::cerr << "Invalid power limit attribute '" << attr << "'\n";
+        return 2;
+      }
+      const auto val = parse_int_range(argv[4], 0, 10000);
+      if (!val) {
+        std::cerr << "Invalid power limit value '" << argv[4] << "'\n";
+        return 2;
+      }
+      if (const auto res = ctrl.set_power_limit(attr, *val); !res) {
+        std::cerr << "Error: " << res.error() << "\n";
+        return 1;
+      }
+      std::cout << attr << "=" << *val << "\n";
+      return 0;
+    }
+    std::cerr << "Usage: legion-toolkit-cli power [--json] | power set <attr> <value>\n";
+    return 2;
+  }
+
   if (cmd == "battery") {
     if (argc == 2) {
       const auto b = ctrl.get_snapshot().battery;
-      std::cout << std::format("present={} status={} capacity={}% power={:.2f}W voltage={:.2f}V conservation={} rapid_charge={}\n",
+      std::cout << std::format("present={} status={} capacity={}% power={:.2f}W voltage={:.2f}V conservation={} rapid_charge={} charge_type={} thresholds={}/{}\n",
                                b.present ? "true" : "false",
                                b.status,
                                b.capacity_pct,
                                b.power_watts,
                                b.voltage_volts,
                                b.conservation_mode.has_value() ? (*b.conservation_mode ? "on" : "off") : "unavailable",
-                               b.rapid_charge.has_value() ? (*b.rapid_charge ? "on" : "off") : "unavailable");
+                               b.rapid_charge.has_value() ? (*b.rapid_charge ? "on" : "off") : "unavailable",
+                               b.charge_type.value_or("unavailable"),
+                               b.charge_start_threshold.has_value() ? std::to_string(*b.charge_start_threshold) : "-",
+                               b.charge_end_threshold.has_value() ? std::to_string(*b.charge_end_threshold) : "-");
+      return 0;
+    }
+    const std::string_view sub(argv[2]);
+    if (sub == "threshold") {
+      if (argc != 5) {
+        std::cerr << "Usage: legion-toolkit-cli battery threshold <start> <end>\n";
+        return 2;
+      }
+      const auto start_pct = parse_int_range(argv[3], 0, 99);
+      const auto end_pct = parse_int_range(argv[4], 1, 100);
+      if (!start_pct || !end_pct || *start_pct >= *end_pct) {
+        std::cerr << "Invalid thresholds (expected 0<=start<end<=100)\n";
+        return 2;
+      }
+      if (const auto res = ctrl.set_charge_thresholds(*start_pct, *end_pct); !res) {
+        std::cerr << "Error: " << res.error() << "\n";
+        return 1;
+      }
+      std::cout << std::format("charge_thresholds={},{}\n", *start_pct, *end_pct);
       return 0;
     }
     if (argc != 4) {
-      std::cerr << "Usage: legion-toolkit-cli battery [conservation on|off | rapid-charge on|off]\n";
+      std::cerr << "Usage: legion-toolkit-cli battery [conservation on|off | rapid-charge on|off | threshold <start> <end>]\n";
       return 2;
     }
-    const std::string_view sub(argv[2]);
     const auto val = llt::parse_on_off(argv[3]);
     if (!val) {
       std::cerr << "Invalid toggle value '" << argv[3] << "'. Expected: on|off\n";

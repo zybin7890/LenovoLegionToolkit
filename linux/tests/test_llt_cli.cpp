@@ -63,6 +63,16 @@ CmdResult run_cli(const std::vector<std::string>& args, const fs::path& sysfs, c
 
 int main() {
   llt_test::SyntheticLegionEnv env("cli");
+  llt_test::write_text(env.sysfs / "firmware/acpi/platform_profile_choices",
+                       "low-power balanced performance max-power custom\n");
+  const fs::path fw_attr = env.sysfs / "class/firmware-attributes/lenovo-wmi-other-0/attributes/ppt_pl1_spl";
+  llt_test::write_text(fw_attr / "current_value", "90\n");
+  llt_test::write_text(fw_attr / "min_value", "50\n");
+  llt_test::write_text(fw_attr / "max_value", "165\n");
+  llt_test::write_text(fw_attr / "type", "integer\n");
+  llt_test::write_text(env.sysfs / "class/power_supply/BAT0/charge_control_start_threshold", "40\n");
+  llt_test::write_text(env.sysfs / "class/power_supply/BAT0/charge_control_end_threshold", "60\n");
+
   const fs::path sock_path = env.root / "llt_cli.sock";
 
   const pid_t dpid = ::fork();
@@ -106,6 +116,21 @@ int main() {
   LLT_CHECK(run_cli({"mode", "performance"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
   LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "performance");
 
+  LLT_CHECK(run_cli({"mode", "extreme"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "max-power");
+
+  const auto pwr_json = run_cli({"power", "--json"}, env.sysfs, env.procfs, sock_path);
+  LLT_CHECK(pwr_json.exit_code == 0 && pwr_json.output.find("\"ppt_pl1_spl\"") != std::string::npos);
+
+  LLT_CHECK(run_cli({"power", "set", "ppt_pl1_spl", "120"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == "120");
+  LLT_CHECK(run_cli({"power", "set", "ppt_pl1_spl", "999"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
+
+  LLT_CHECK(run_cli({"battery", "threshold", "75", "80"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(llt_test::read_text(env.sysfs / "class/power_supply/BAT0/charge_control_start_threshold") == "75");
+  LLT_CHECK(llt_test::read_text(env.sysfs / "class/power_supply/BAT0/charge_control_end_threshold") == "80");
+  LLT_CHECK(run_cli({"battery", "threshold", "85", "80"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
+
   LLT_CHECK(run_cli({"battery", "conservation", "on"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
   LLT_CHECK(llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode") == "1");
 
@@ -129,6 +154,42 @@ int main() {
   ::kill(dpid, SIGTERM);
   int st = 0;
   ::waitpid(dpid, &st, 0);
+
+#ifdef LLT_GUI_BIN
+  {
+    int pipefd[2]{};
+    LLT_CHECK(::pipe(pipefd) == 0);
+    const pid_t gpid = ::fork();
+    LLT_CHECK(gpid >= 0);
+    if (gpid == 0) {
+      ::close(pipefd[0]);
+      ::dup2(pipefd[1], STDOUT_FILENO);
+      ::dup2(pipefd[1], STDERR_FILENO);
+      ::close(pipefd[1]);
+      ::unsetenv("DISPLAY");
+      ::unsetenv("WAYLAND_DISPLAY");
+      ::unsetenv("XDG_RUNTIME_DIR");
+      ::setenv("GDK_BACKEND", "x11", 1);
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::execl(LLT_GUI_BIN, LLT_GUI_BIN, "--self-test", nullptr);
+      ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::string gout;
+    char buf[1024];
+    while (true) {
+      const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+      if (n <= 0) break;
+      gout.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int gst = 0;
+    ::waitpid(gpid, &gst, 0);
+    LLT_CHECK(WIFEXITED(gst) && WEXITSTATUS(gst) == 0);
+    LLT_CHECK(gout.find("headless mode") != std::string::npos);
+  }
+#endif
 
   std::cout << "test_llt_cli passed\n";
   return 0;

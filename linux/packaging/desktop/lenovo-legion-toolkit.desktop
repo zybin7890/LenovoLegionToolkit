@@ -6,6 +6,6 @@ Comment=Control Lenovo Legion thermal modes, battery conservation, RGB keyboard,
 Exec=/usr/bin/legion-toolkit
 Icon=/usr/share/pixmaps/lenovo-legion-toolkit.png
 Terminal=false
-Categories=System;Settings;HardwareSettings;Utility;
+Categories=Settings;HardwareSettings;
 StartupNotify=true
 Keywords=lenovo;legion;thermal;battery;fan;rgb;
