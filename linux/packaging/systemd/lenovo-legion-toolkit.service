@@ -1,0 +1,17 @@
+[Unit]
+Description=Lenovo Legion Toolkit Daemon (C++26)
+Documentation=file:///usr/share/doc/lenovo-legion-toolkit/README.md
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/legion-toolkitd --foreground
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target

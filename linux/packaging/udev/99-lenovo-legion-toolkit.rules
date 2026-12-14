@@ -1,0 +1,5 @@
+# Lenovo Legion Toolkit udev rules for ACPI / ideapad_acpi / legion_laptop / kbd LED
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="VPC2004:00", RUN+="/bin/chgrp -R plugdev /sys%p", RUN+="/bin/chmod -R g+rw /sys%p"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="legion_laptop", RUN+="/bin/chgrp -R plugdev /sys%p", RUN+="/bin/chmod -R g+rw /sys%p"
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*kbd_backlight*", RUN+="/bin/chgrp plugdev /sys%p/brightness", RUN+="/bin/chmod g+rw /sys%p/brightness"
+SUBSYSTEM=="power_supply", ACTION=="change", ENV{POWER_SUPPLY_ONLINE}=="*", TAG+="systemd"

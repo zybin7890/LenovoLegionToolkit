@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lenovo Legion Toolkit
+GenericName=Hardware & Thermal Manager
+Comment=Control Lenovo Legion thermal modes, battery conservation, RGB keyboard, and fans
+Exec=/usr/bin/legion-toolkit
+Icon=/usr/share/pixmaps/lenovo-legion-toolkit.png
+Terminal=false
+Categories=System;Settings;HardwareSettings;Utility;
+StartupNotify=true
+Keywords=lenovo;legion;thermal;battery;fan;rgb;
