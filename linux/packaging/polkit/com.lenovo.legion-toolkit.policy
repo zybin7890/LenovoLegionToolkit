@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit 1 Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Lenovo Legion Toolkit (Linux C++26 Port)</vendor>
+  <vendor_url>https://github.com/BartoszCichecki/LenovoLegionToolkit</vendor_url>
+  <action id="com.lenovo.legion-toolkit.control">
+    <description>Control Lenovo Legion hardware power, battery, keyboard, and fans</description>
+    <message>Authentication is required to configure Lenovo Legion hardware settings</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/sbin/legion-toolkitd</annotate>
+  </action>
+</policyconfig>

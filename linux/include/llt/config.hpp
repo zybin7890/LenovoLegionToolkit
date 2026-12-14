@@ -1,0 +1,23 @@
+#pragma once
+
+#include "llt/types.hpp"
+
+#include <expected>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace llt {
+
+[[nodiscard]] std::filesystem::path system_config_path();
+[[nodiscard]] std::filesystem::path user_config_path();
+[[nodiscard]] std::vector<std::filesystem::path> config_search_paths();
+
+[[nodiscard]] AutomationConfig load_automation_config();
+[[nodiscard]] std::expected<AutomationConfig, std::string> parse_automation_ini(
+    std::string_view content, std::string source_label = {});
+[[nodiscard]] std::string serialize_automation_ini(const AutomationConfig& cfg);
+[[nodiscard]] std::expected<void, std::string> save_automation_config(
+    const AutomationConfig& cfg, const std::filesystem::path& path);
+
+}  // namespace llt
