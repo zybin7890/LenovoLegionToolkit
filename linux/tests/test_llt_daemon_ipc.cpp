@@ -116,6 +116,10 @@ int main() {
   const auto fans = client.send_raw("FANS");
   LLT_CHECK(fans.has_value() && fans->find("\"rpm\":2400") != std::string::npos);
 
+  LLT_CHECK(client.send_raw("SET_HYBRID_MODE off")->find("\"hybrid_mode\":false") != std::string::npos);
+  LLT_CHECK(client.send_raw("SET_HYBRID_MODE 2")->find("\"ok\":false") != std::string::npos);
+  LLT_CHECK(llt_test::read_text(env.sysfs / "devices/platform/legion_laptop/hybrid_mode") == "0");
+
   LLT_CHECK(client.send_raw("SET_MODE balanced")->find("\"ok\":true") != std::string::npos);
   LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "balanced");
 
@@ -282,6 +286,9 @@ int main() {
     LLT_CHECK(deny_pl.has_value() && deny_pl->find("\"ok\":false") != std::string::npos);
     LLT_CHECK(deny_pl->find("permission denied") != std::string::npos);
 
+
+    const auto deny_gpu = aclient.send_raw("SET_HYBRID_MODE on");
+    LLT_CHECK(deny_gpu.has_value() && deny_gpu->find("permission denied") != std::string::npos);
 
     const auto deny_mode = aclient.send_raw("SET_MODE extreme");
     LLT_CHECK(deny_mode.has_value() && deny_mode->find("\"ok\":false") != std::string::npos);

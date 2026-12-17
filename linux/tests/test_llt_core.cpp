@@ -56,6 +56,19 @@ int main() {
   LLT_CHECK(backend.set_power_mode(llt::PowerMode::Performance).has_value());
   LLT_CHECK(backend.read_power_mode().first == llt::PowerMode::Performance);
 
+  const auto hybrid_path = env.sysfs / "devices/platform/legion_laptop/hybrid_mode";
+  llt_test::write_text(hybrid_path, "2\n");
+  LLT_CHECK(!backend.read_gpu_state().hybrid_mode.has_value());
+  LLT_CHECK(!backend.set_hybrid_mode(false));
+  LLT_CHECK(llt_test::read_text(hybrid_path) == "2");
+  std::filesystem::remove(hybrid_path);
+  LLT_CHECK(!backend.set_hybrid_mode(true));
+  LLT_CHECK(!std::filesystem::exists(hybrid_path));
+  llt_test::write_text(hybrid_path, "off\n");
+  LLT_CHECK(backend.set_hybrid_mode(true));
+  LLT_CHECK(llt_test::read_text(hybrid_path) == "on");
+  LLT_CHECK(backend.read_gpu_state().hybrid_mode == true);
+
   LLT_CHECK(backend.set_conservation_mode(true).has_value());
   LLT_CHECK(backend.set_rapid_charge(true).has_value());
   LLT_CHECK(backend.set_hardware_switch(llt::HardwareSwitch::FnLock, true).has_value());

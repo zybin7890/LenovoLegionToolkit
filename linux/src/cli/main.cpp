@@ -20,6 +20,7 @@ void print_usage() {
       << "  mode [quiet|balanced|performance|extreme|custom]  Get or set thermal/power mode\n"
       << "  power [--json]                                    Show custom power limits\n"
       << "  power set <attr> <value>                          Set firmware power limit\n"
+      << "  gpu [hybrid|discrete]                             Get or set GPU mode (may require reboot)\n"
       << "  battery [conservation on|off | rapid-charge on|off | threshold <start> <end>]\n"
       << "  set <fn-lock|touchpad|camera|usb-charging|overdrive> <on|off>\n"
       << "  kbd [off|low|high|0..255]                         Get or set keyboard backlight\n"
@@ -189,6 +190,24 @@ int main(int argc, char* argv[]) {
     }
     std::cerr << "Usage: legion-toolkit-cli power [--json] | power set <attr> <value>\n";
     return 2;
+  }
+
+  if (cmd == "gpu") {
+    if (argc == 2) {
+      std::cout << ctrl.get_snapshot().gpu.mode_summary << "\n";
+      return 0;
+    }
+    const std::string_view mode(argv[2]);
+    if (argc != 3 || (mode != "hybrid" && mode != "discrete")) {
+      std::cerr << "Usage: legion-toolkit-cli gpu [hybrid|discrete]\n";
+      return 2;
+    }
+    if (const auto res = ctrl.set_hybrid_mode(mode == "hybrid"); !res) {
+      std::cerr << "Error: " << res.error() << "\n";
+      return 1;
+    }
+    std::cout << "gpu=" << mode << " (a reboot may be required)\n";
+    return 0;
   }
 
   if (cmd == "battery") {

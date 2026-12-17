@@ -53,7 +53,7 @@ install -m 0644 "${SRC_DIR}/README.md" \
   "${STAGE_DIR}/usr/share/doc/lenovo-legion-toolkit/README.md"
 
 # Detect shared library dependencies cleanly via dpkg-shlibdeps or fallback
-DEPENDS_LINE="libc6 (>= 2.38), libstdc++6 (>= 14), libgcc-s1, libqt6widgets6 (>= 6.8), libqt6concurrent6 (>= 6.8), libkf6globalaccel6"
+DEPENDS_LINE="libc6 (>= 2.38), libstdc++6 (>= 14), libgcc-s1, libqt6dbus6 (>= 6.8), libqt6widgets6 (>= 6.8), libqt6concurrent6 (>= 6.8), libkf6globalaccel6"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
   TMP_CTRL="$(mktemp -d /tmp/llt-shlib.XXXXXX)"
   mkdir -p "${TMP_CTRL}/debian"
@@ -82,7 +82,7 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 2.0.0-1
+Version: 2.1.0-1
 Section: utils
 Priority: optional
 Architecture: amd64

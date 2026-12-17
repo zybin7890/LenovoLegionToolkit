@@ -845,16 +845,26 @@ std::expected<void, std::string> SysfsBackend::set_hardware_switch(HardwareSwitc
   return write_sysfs_file(*p, enabled ? "1" : "0");
 }
 
+std::expected<void, std::string> SysfsBackend::set_hybrid_mode(bool enabled) const {
+  const auto path = find_legion_attr("hybrid_mode");
+  if (!path) return std::unexpected("hybrid_mode sysfs node not found");
+  const auto current = read_sysfs_file(*path);
+  if (!current) return std::unexpected(current.error());
+  // Never treat a multi-state GPU selector as a boolean switch.
+  if (*current == "0" || *current == "1")
+    return write_sysfs_file(*path, enabled ? "1" : "0");
+  if (*current == "on" || *current == "off")
+    return write_sysfs_file(*path, enabled ? "on" : "off");
+  return std::unexpected("unsupported hybrid_mode format");
+}
+
 GpuState SysfsBackend::read_gpu_state() const {
   GpuState gpu;
 
   if (const auto p = find_legion_attr("hybrid_mode")) {
     if (const auto val = read_sysfs_file(*p)) {
-      if (const auto num = parse_ll(*val)) {
-        gpu.hybrid_mode = (*num != 0);
-      } else {
+      if (*val == "0" || *val == "1" || *val == "on" || *val == "off")
         gpu.hybrid_mode = parse_on_off(*val);
-      }
     }
   }
   if (const auto p = find_legion_attr("gsync")) {

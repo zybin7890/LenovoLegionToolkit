@@ -159,8 +159,8 @@ struct Card {
 inline void theme(bool dark) {
   QPalette pal;
   QColor text = dark ? "#f4f4f4" : "#202020", bg = dark ? "#202020" : "#f3f3f3";
-  QColor panel = dark ? "#292929" : "#fafafa", card = dark ? "#333333" : "#ffffff";
-  QColor accent = dark ? "#77cfff" : "#0067c0", contrast = dark ? "#161616" : "#ffffff";
+  QColor panel = dark ? "#2b2b2b" : "#fafafa", card = dark ? "#383838" : "#ffffff";
+  QColor accent = dark ? "#4cc2ff" : "#0067c0", contrast = dark ? "#161616" : "#ffffff";
   pal.setColor(QPalette::Window, bg);
   pal.setColor(QPalette::WindowText, text);
   pal.setColor(QPalette::Text, text);
@@ -178,8 +178,9 @@ inline void theme(bool dark) {
     QScrollArea {border:0; background:%1;}
     QFrame#card {background:%2; border:1px solid %3; border-radius:5px;}
     QLabel#title {font-size:26px; font-weight:600;}
-    QLabel#group {font-size:15px; font-weight:600; padding:9px 0 4px;}
-    QLabel#sub {font-size:12px; color:%4;}
+    QLabel#group {font-size:22px; font-weight:600; padding:16px 0 12px;}
+    QLabel#sensorTitle,QFrame#card QLabel#body {font-size:15px; font-weight:600;}
+    QLabel#sub {font-size:13px; color:%4;}
     QLabel#status {font-size:12px; color:%5;}
     QToolButton {border:0; border-radius:4px; background:transparent; font-size:12px;}
     QToolButton:hover {background:%2;}

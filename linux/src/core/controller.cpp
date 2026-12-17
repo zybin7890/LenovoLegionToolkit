@@ -185,6 +185,13 @@ std::expected<void, std::string> LegionController::set_conservation_mode(bool en
   return sysfs_.set_conservation_mode(enabled);
 }
 
+std::expected<void, std::string> LegionController::set_hybrid_mode(bool enabled) const {
+  if (should_use_ipc()) {
+    return send_ipc_mutation(std::format("SET_HYBRID_MODE {}", enabled ? "on" : "off"));
+  }
+  return sysfs_.set_hybrid_mode(enabled);
+}
+
 std::expected<void, std::string> LegionController::set_rapid_charge(bool enabled) const {
   if (should_use_ipc()) {
     return send_ipc_mutation(std::format("SET_RAPID_CHARGE {}", enabled ? "on" : "off"));

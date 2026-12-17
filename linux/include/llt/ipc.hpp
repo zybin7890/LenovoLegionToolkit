@@ -18,6 +18,7 @@ enum class IpcCommandKind : std::uint8_t {
   Fans,
   SetMode,
   SetConservation,
+  SetHybridMode,
   SetRapidCharge,
   SetSwitch,
   SetKbd,

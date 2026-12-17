@@ -33,6 +33,7 @@ class SysfsBackend {
 
   [[nodiscard]] std::expected<void, std::string> set_power_mode(PowerMode mode) const;
   [[nodiscard]] std::expected<void, std::string> set_conservation_mode(bool enabled) const;
+  [[nodiscard]] std::expected<void, std::string> set_hybrid_mode(bool enabled) const;
   [[nodiscard]] std::expected<void, std::string> set_rapid_charge(bool enabled) const;
   [[nodiscard]] std::expected<void, std::string> set_charge_thresholds(int start_pct, int end_pct) const;
   [[nodiscard]] std::expected<void, std::string> set_hardware_switch(HardwareSwitch sw, bool enabled) const;

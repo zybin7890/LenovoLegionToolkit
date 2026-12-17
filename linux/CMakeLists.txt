@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 2.0.0 LANGUAGES C CXX)
+project(lenovo_legion_toolkit VERSION 2.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +11,7 @@ option(LLT_BUILD_GUI "Build Qt 6 desktop GUI" ON)
 
 find_package(Threads REQUIRED)
 if(LLT_BUILD_GUI)
-  find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Concurrent)
+  find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Concurrent DBus)
   find_package(KF6GlobalAccel REQUIRED)
 endif()
 
@@ -63,12 +63,14 @@ target_link_libraries(legion-toolkit-cli PRIVATE
 if(LLT_BUILD_GUI)
   add_executable(legion-toolkit
     src/gui/main.cpp
+    src/gui/extras.hpp
     src/gui/machine.c
   )
+  set_target_properties(legion-toolkit PROPERTIES AUTOMOC ON)
   target_link_libraries(legion-toolkit PRIVATE
     llt_core
     llt_compile_options
-    Qt6::Widgets Qt6::Concurrent KF6::GlobalAccel
+    Qt6::Widgets Qt6::DBus Qt6::Concurrent KF6::GlobalAccel
   )
 endif()
 

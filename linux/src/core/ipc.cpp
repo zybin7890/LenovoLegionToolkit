@@ -114,6 +114,7 @@ bool is_ipc_mutation(IpcCommandKind kind) noexcept {
       return false;
     case IpcCommandKind::SetMode:
     case IpcCommandKind::SetConservation:
+    case IpcCommandKind::SetHybridMode:
     case IpcCommandKind::SetRapidCharge:
     case IpcCommandKind::SetSwitch:
     case IpcCommandKind::SetKbd:
@@ -315,6 +316,15 @@ std::expected<IpcCommand, std::string> parse_and_validate_ipc_request(std::strin
     cmd.toggle = *val;
     return cmd;
   }
+  if (verb == "SET_HYBRID_MODE" && tokens.size() == 2) {
+    const auto val = parse_on_off(tokens[1]);
+    if (!val) {
+      return std::unexpected("invalid hybrid-mode value (expected on|off)");
+    }
+    cmd.kind = IpcCommandKind::SetHybridMode;
+    cmd.toggle = *val;
+    return cmd;
+  }
   if (verb == "SET_RAPID_CHARGE" && tokens.size() == 2) {
     const auto val = parse_on_off(tokens[1]);
     if (!val) {
@@ -485,6 +495,13 @@ std::string execute_ipc_command(const IpcCommand& cmd, const SysfsBackend& sysfs
         return make_error_json(res.error());
       }
       return std::format("{{\"ok\":true,\"conservation_mode\":{}}}",
+                         cmd.toggle ? "true" : "false");
+    }
+    case IpcCommandKind::SetHybridMode: {
+      if (const auto res = sysfs.set_hybrid_mode(cmd.toggle); !res) {
+        return make_error_json(res.error());
+      }
+      return std::format("{{\"ok\":true,\"hybrid_mode\":{}}}",
                          cmd.toggle ? "true" : "false");
     }
     case IpcCommandKind::SetRapidCharge: {

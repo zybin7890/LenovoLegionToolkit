@@ -116,6 +116,13 @@ int main() {
   LLT_CHECK(fans_json.output.find("\"rpm\":2400") != std::string::npos);
   LLT_CHECK(fans_json.output.find("\"supports_custom_curve\":true") != std::string::npos);
 
+  const auto hybrid_path = env.sysfs / "devices/platform/legion_laptop/hybrid_mode";
+  LLT_CHECK(run_cli({"gpu", "discrete"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(llt_test::read_text(hybrid_path) == "0");
+  LLT_CHECK(run_cli({"gpu", "auto"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
+  LLT_CHECK(run_cli({"gpu", "hybrid"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(llt_test::read_text(hybrid_path) == "1");
+
   LLT_CHECK(run_cli({"mode", "performance"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
   LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "performance");
 

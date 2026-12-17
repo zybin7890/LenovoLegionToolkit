@@ -1,4 +1,4 @@
-# Lenovo Legion Toolkit for Debian · 2.0.0
+# Lenovo Legion Toolkit for Debian · 2.1.0
 
 本目录提供 Debian 13 amd64、KDE Plasma 6 Wayland 版。Qt 6 桌面程序、命令行和系统服务使用 C++26，设备型号、BIOS 和内核信息由 C23 模块读取。Windows WPF 版保留在仓库其他目录。
 
@@ -7,7 +7,7 @@
 在包含下载包的目录执行以下命令。
 
 ```sh
-sudo apt install ./lenovo-legion-toolkit_2.0.0-1_amd64.deb
+sudo apt install ./lenovo-legion-toolkit_2.1.0-1_amd64.deb
 llt status --json
 legion-toolkit
 ```
@@ -16,12 +16,14 @@ legion-toolkit
 
 ## 功能和边界
 
-- 主页和托盘可切换驱动列出的性能模式。主页显示显卡状态与占用进程，提供硬件开关和 KDE 显示设置入口。
-- 电池页显示电量、健康度和充电方式。支持养护、快充和阈值的机型可直接调整。
-- 键盘页控制背光和四区颜色。散热页展示温度、转速、风扇曲线和固件功耗限制。具体选项取决于内核、固件与机型暴露的 sysfs 节点。
-- 自动化页分别设置插电和电池模式。保存后由系统服务应用，规则写入 /etc/lenovo-legion-toolkit/automation.ini，优先于 config.ini。
-- 宏页使用 KDE 全局快捷键触发八个预设操作，工具箱需要驻留。驱动与更新页使用可选的 fwupd 和 KDE Discover。设置页可选深浅色、登录启动、托盘行为和刷新间隔。关于页显示硬件和系统信息。
-- Windows 专用的 WMI、联想驱动安装器、LampArray 逐键灯效、任意按键录放及全部 Windows 自动化触发条件尚未移植。KDE 快捷键不模拟键盘输入。虚拟机测试无法确认特定笔记本的 EC 或固件行为。
+- 主页按窗口宽度排列 CPU、GPU、主板与电池、内存与磁盘读数。可在设置中隐藏传感器。CPU 使用率从第二次采样开始显示。性能模式由驱动列出，齿轮按钮进入散热与功耗控制。
+- 电池模式可选正常、养护和快充。电池页显示电量、容量、健康度、充电阈值和当前放电期间的功率范围。剩余时间按瞬时放电速率估算。
+- 显卡区域显示电源状态与占用进程。仅在驱动提供可识别的双状态 hybrid_mode 时启用切换。命令行用 `llt gpu` 查询，`llt gpu hybrid` 和 `llt gpu discrete` 切换。请先保存工作，部分设备需重启。
+- 键盘页提供亮度控制与六组本地四区配色。点击键帽选取整个分区，选择纯色或静态渐变。保存配置仅写入本机，点击应用才写入设备。
+- 自动化页支持手动、工具箱启动、电源接入或断开、电量升降到阈值、每日定时、显示器数量增减。拖动动作调整顺序。规则需要工具箱驻留，按刷新间隔检查。独立的系统服务可在界面退出后执行插拔电源策略，保存于 `/etc/lenovo-legion-toolkit/automation.ini`。避免为两者配置冲突动作。
+- 宏页保留八个预设操作，支持录制自定义按键、编辑延迟、重复播放和绑定 KDE 全局快捷键。录制仅在录制按钮获得焦点时生效，Esc 停止。按键序列保存在本地用户设置中，请勿录入密码。回放依赖桌面门户的 RemoteDesktop 键盘授权，授权后有两秒时间切换窗口。
+- 驱动与更新页接入 fwupd 和 KDE Discover。设置页支持主题、登录启动、托盘行为和刷新间隔。
+- 设备控制取决于内核与固件。Windows 专用 WMI、联想驱动安装器、LampArray 逐键和动态灯效、鼠标录放及部分自动化条件尚未移植。模拟 sysfs 无法证明实际 EC 或固件行为。
 
 ## 从源码构建
 
@@ -32,7 +34,7 @@ sudo apt install build-essential cmake qt6-base-dev qt6-wayland libkf6globalacce
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
-bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.0.0-1_amd64.deb"
+bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.1.0-1_amd64.deb"
 ```
 
-在 Plasma 会话执行 `QT_QPA_PLATFORM=wayland legion-toolkit --self-test`，检查九页导航、主题和自动化开关。设置 LLT_SCREENSHOT 可输出主页截图。无桌面时自测使用 Qt offscreen。硬件测试通过 LLT_SYSFS_ROOT 和 LLT_PROC_ROOT 指向测试目录，IPC 测试通过 LLT_SOCKET_PATH 使用独立套接字。
+在 Plasma 会话执行 `QT_QPA_PLATFORM=wayland legion-toolkit --self-test`，检查九页导航、主题、灯光配置选择、自动化条件与按键录制。设置 LLT_SCREENSHOT 可输出主页以及同目录下带页面后缀的电池、键盘、自动化和宏截图。无桌面时自测使用 Qt offscreen。硬件测试通过 LLT_SYSFS_ROOT 和 LLT_PROC_ROOT 指向测试目录，IPC 测试通过 LLT_SOCKET_PATH 使用独立套接字。
