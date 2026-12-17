@@ -7,6 +7,10 @@
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QMessageBox>
+#include <QButtonGroup>
+#include <QGridLayout>
+#include <QComboBox>
+#include <QSignalBlocker>
 #include <utility>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -276,6 +280,10 @@ class Player final : public QObject {
 
 inline bool edit(QWidget *parent, const QString& path) {
   Editor dialog(parent, path);
+  if (path.startsWith("macros/pad") && !QSettings().contains(path+"/steps")) {
+    dialog.name->setText("数字键 " + path.right(1));
+    QTimer::singleShot(0,&dialog,[&dialog]{dialog.findChild<QPushButton*>("recordMacro")->click();});
+  }
   if (!dialog.exec()) return false;
   QSettings settings;
   settings.beginGroup(path);
@@ -330,6 +338,7 @@ inline void addRow(QVBoxLayout *v, QString id, bool live) {
       else card.hint("请先停止其他宏");
       return;
     }
+    if (!QSettings().value("macroEnabled",true).toBool()) return card.hint("请先启用宏");
     if (qApp->activeModalWidget()) return;
     auto *player = new Player(card, path);
     play->setText("停止");
@@ -345,13 +354,80 @@ inline void addRow(QVBoxLayout *v, QString id, bool live) {
 }
 
 inline void addCustom(QVBoxLayout *v, bool live) {
+  auto *enabled = ui::Card(v, "启用", "宏需要 Lenovo Legion Toolkit 保持运行。").add(new ui::Toggle("启用宏"));
+  enabled->setChecked(QSettings().value("macroEnabled", true).toBool());
+  v->addSpacing(24);
+  auto *area = new QWidget;
+  v->addWidget(area);
+  auto *body = new QHBoxLayout(area);
+  body->setContentsMargins(0,0,0,0);
+  body->setSpacing(42);
+  auto *pad = new QGridLayout;
+  pad->setSpacing(9);
+  pad->setAlignment(Qt::AlignTop);
+  body->addLayout(pad);
+  auto *group = new QButtonGroup(area);
+  for (int i = 0; i < 10; ++i) {
+    auto *button = new QPushButton(QString::number(i));
+    button->setFixedSize(54,54);
+    button->setCheckable(true);
+    button->setStyleSheet("QPushButton{min-height:54px;max-height:54px;font-size:20px;font-weight:600;padding:0;} QPushButton:checked{background:palette(highlight);color:palette(highlighted-text);}");
+    group->addButton(button, i);
+    pad->addWidget(button, i ? 2-(i-1)/3 : 3, i ? (i-1)%3 : 1);
+  }
+  auto *options = ui::column(nullptr, 9);
+  body->addLayout(options,1);
+  auto *repeat = ui::Card(options,"↻    重复").add(new QComboBox);
+  repeat->addItem("不重复");
+  for (int i=2;i<=100;++i) repeat->addItem(QString("重复 %1 次").arg(i));
+  repeat->setMinimumWidth(166);
+  auto *ignore = ui::Card(options,"◷    忽略延迟").add(new ui::Toggle("忽略延迟"));
+  auto interrupt = ui::Card(options,"⇥    按下其他键时中断");
+  interrupt.add(new ui::Toggle("按下其他键时中断"));
+  interrupt.box->setEnabled(false);
+  interrupt.box->setToolTip("Wayland 下请再次按下绑定快捷键来停止播放");
+  options->addSpacing(8);
+  auto *source = ui::Card(options,"⚙    录制选项").add(new QComboBox);
+  source->addItem("仅键盘");
+  source->setMinimumWidth(166);
+  auto *record = new QPushButton("录制");
+  record->setObjectName("primary");
+  record->setMinimumWidth(166);
+  options->addSpacing(8);
+  options->addWidget(record,0,Qt::AlignRight);
+  auto path = [group]{return "macros/pad" + QString::number(group->checkedId());};
+  auto load = [=] {
+    QSettings s;
+    QSignalBlocker blocker(ignore);
+    repeat->setCurrentIndex(s.value(path()+"/repeat",1).toInt()-1);
+    ignore->setChecked(s.value(path()+"/ignore",false).toBool());
+    record->setText(s.contains(path()+"/steps") ? "编辑录制" : "录制");
+  };
+  QObject::connect(group,&QButtonGroup::idClicked,area,load);
+  group->button(0)->click();
+  QObject::connect(repeat,&QComboBox::activated,area,[=](int i){QSettings().setValue(path()+"/repeat",i+1);});
+  QObject::connect(ignore,&QCheckBox::toggled,area,[=](bool on){QSettings().setValue(path()+"/ignore",on);});
+  area->setEnabled(enabled->isChecked());
+  QObject::connect(enabled,&QCheckBox::toggled,area,[=](bool on){
+    QSettings().setValue("macroEnabled",on);
+    area->setEnabled(on);
+    if (!on) if (auto *p=area->window()->findChild<Player*>()) p->finish("已停止");
+  });
+  v->addSpacing(24);
   ui::Card header(v, "自定义宏", "快捷键编辑后自动绑定。回放需桌面授权，按同一快捷键可停止。");
   auto *create = header.add(new QPushButton("添加宏"));
   auto *list = ui::column();
   v->addLayout(list);
   QSettings settings;
   settings.beginGroup("macros");
-  for (const auto& id : settings.childGroups()) addRow(list, id, live);
+  for (const auto& id : settings.childGroups())
+    if (settings.contains(id+"/steps")) addRow(list, id, live);
+  QObject::connect(record,&QPushButton::clicked,area,[=] {
+    auto id = path().section('/',1);
+    bool exists = QSettings().contains(path()+"/steps");
+    if (edit(area,path()) && !exists) addRow(list,id,live);
+    load();
+  });
   QObject::connect(create, &QPushButton::clicked, header.box, [=] {
     auto id = QUuid::createUuid().toString(QUuid::Id128);
     if (edit(header.box, "macros/" + id)) addRow(list, id, live);
@@ -384,11 +460,12 @@ inline bool macroSelfTest() {
 
 
 inline void addMacros(QVBoxLayout *v) {
-  auto *hint = ui::label("通过 KDE 注册全局快捷键。工具箱驻留时生效，清空组合键并保存即可解绑。", "sub");
+  auto *hint = ui::label("录制一系列按键，并用绑定的快捷键调用它们。");
   hint->setWordWrap(true);
   v->addWidget(hint);
   const bool live = !QCoreApplication::arguments().contains("--self-test") &&
                     qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("KDE");
+  v->addSpacing(16);
   macro_ui::addCustom(v, live);
   struct Binding { const char *title, *command; };
   constexpr Binding bindings[] = {
@@ -544,26 +621,79 @@ inline bool checkTriggers() {
 class Rules final : public QObject {
   QSettings &settings;
   ui::Card header;
-  QComboBox *selector;
+  QVBoxLayout *cards;
+  ui::Toggle *master;
   QVariantList rules;
   std::optional<Sample> previous;
   QProcess process;
   struct Job { QString name; QStringList commands; };
   QList<Job> queue;
 
-  void populate(int selected) {
-    selector->clear();
-    for (auto &item : rules) {
-      auto rule = item.toMap();
-      auto text = rule.value("name").toString();
-      const int kind = rule.value("trigger").toInt();
-      text += "  ·  " + triggers.value(kind);
-      if (kind == Above || kind == Below) text += rule.value("battery").toString() + "%";
-      if (kind == Clock) text += rule.value("time").toTime().toString("HH:mm");
-      if (!rule.value("enabled").toBool()) text += "  ·  已停用";
-      selector->addItem(text);
+  void populate(int) {
+    while (auto *item = cards->takeAt(0)) {
+      if (item->widget()) item->widget()->deleteLater();
+      delete item;
     }
-    selector->setCurrentIndex(qMin(selected, selector->count() - 1));
+    for (bool manual : {false,true}) {
+      if (manual) {
+        cards->addSpacing(20);
+        cards->addWidget(ui::label("快捷操作","title"));
+        cards->addWidget(ui::label("可手动运行下列操作。"));
+        cards->addSpacing(14);
+      }
+      for (int i=0;i<rules.size();++i) {
+        auto rule=rules.at(i).toMap();
+        int kind=rule.value("trigger").toInt();
+        if ((kind==Manual)!=manual) continue;
+        auto title=rule.value("name").toString();
+        QString detail=QString("%1 个步骤").arg(rule.value("steps").toStringList().size());
+        if (!manual) detail+="  ·  "+triggers.value(kind);
+        if (kind == Above || kind == Below) detail += rule.value("battery").toString() + "%";
+        if (kind == Clock) detail += rule.value("time").toTime().toString("HH:mm");
+        if (!rule.value("enabled").toBool()) detail+="  ·  已停用";
+        ui::Card card(cards,title,detail);
+        auto *icon=ui::label(manual?"▷":"⤴");
+        icon->setStyleSheet("font-size:22px;padding-right:10px;");
+        card.row->insertWidget(0,icon);
+        auto *expand=card.add(new QToolButton);
+        expand->setArrowType(Qt::DownArrow);
+        expand->setCheckable(true);
+        expand->setAccessibleName("展开操作");
+        auto *tools=new QWidget;
+        cards->addWidget(tools);
+        tools->hide();
+        auto *line=new QHBoxLayout(tools);
+        line->addStretch();
+        auto button=[line,tools](QString text,auto fn){
+          auto *b=new QPushButton(text);
+          line->addWidget(b);
+          QObject::connect(b,&QPushButton::clicked,tools,fn);
+          return b;
+        };
+        for (int step : {-1, 1}) {
+          int j = i + step;
+          while (j >= 0 && j < rules.size() &&
+                 (rules[j].toMap().value("trigger").toInt() == Manual) != manual) j += step;
+          button(step < 0 ? "上移" : "下移", [this,i,j] {
+            rules.swapItemsAt(i,j);
+            save(j);
+          })->setEnabled(j >= 0 && j < rules.size());
+        }
+        button("运行",[this,rule]{run(rule);});
+        button("编辑",[this,i]{edit(i);});
+        button("删除",[this,i]{rules.removeAt(i);save(i);});
+        connect(expand,&QToolButton::toggled,tools,[=](bool open){
+          tools->setVisible(open);
+          expand->setArrowType(open?Qt::UpArrow:Qt::DownArrow);
+        });
+      }
+      cards->addSpacing(8);
+      auto *add=new QPushButton("添加新操作");
+      add->setObjectName("primary");
+      add->setMinimumWidth(134);
+      cards->addWidget(add,0,Qt::AlignRight);
+      connect(add,&QPushButton::clicked,this,[this,manual]{edit(-1,manual);});
+    }
   }
 
   void save(int selected) {
@@ -573,7 +703,7 @@ class Rules final : public QObject {
     header.hint(settings.status() == QSettings::NoError ? "已保存，自动触发需要工具箱驻留。" : "设置写入失败");
   }
 
-  void edit(int index) {
+  void edit(int index, bool manual=false) {
     const auto rule = rules.value(index).toMap();
     QDialog dialog(header.box);
     dialog.setWindowTitle(index < 0 ? "添加规则" : "编辑规则");
@@ -587,7 +717,7 @@ class Rules final : public QObject {
     form->addRow(enabled);
     auto *trigger = new QComboBox;
     trigger->addItems(triggers);
-    trigger->setCurrentIndex(rule.value("trigger", 0).toInt());
+    trigger->setCurrentIndex(rule.value("trigger", int(manual ? Manual : Plugged)).toInt());
     form->addRow("触发条件", trigger);
     auto *battery = new QSpinBox;
     battery->setRange(0, 100);
@@ -686,31 +816,14 @@ class Rules final : public QObject {
 
  public:
   Rules(QVBoxLayout *v, QSettings &prefs)
-      : QObject(v), settings(prefs), header(v, "自动化规则", "工具箱驻留时按刷新间隔检测，条件发生变化后依次执行。"),
-        selector(new QComboBox), rules(settings.value("automation/rules").toList()) {
-    auto *create = header.add(new QPushButton("添加规则"));
-    connect(create, &QPushButton::clicked, this, [this] { edit(-1); });
-    auto *row = new QHBoxLayout;
-    v->addLayout(row);
-    selector->setPlaceholderText("尚无规则");
-    selector->setAccessibleName("自动化规则");
-    row->addWidget(selector, 1);
-    auto *start = new QPushButton("运行");
-    auto *change = new QPushButton("编辑");
-    auto *remove = new QPushButton("删除");
-    for (auto *button : {start, change, remove}) {
-      row->addWidget(button);
-      button->setEnabled(false);
-      connect(selector, &QComboBox::currentIndexChanged, button, [button](int i) { button->setEnabled(i >= 0); });
-    }
+      : QObject(v), settings(prefs), header(v,"启用","自动操作需要 Lenovo Legion Toolkit 保持运行。"),
+        cards(ui::column(nullptr,9)), master(header.add(new ui::Toggle("自动操作"))),
+        rules(settings.value("automation/rules").toList()) {
+    master->setChecked(settings.value("automation/enabled",true).toBool());
+    connect(master,&QCheckBox::toggled,this,[this](bool on){ settings.setValue("automation/enabled",on); });
+    v->addSpacing(18);
+    v->addLayout(cards);
     populate(0);
-    connect(start, &QPushButton::clicked, this, [this] { run(rules.value(selector->currentIndex()).toMap()); });
-    connect(change, &QPushButton::clicked, this, [this] { edit(selector->currentIndex()); });
-    connect(remove, &QPushButton::clicked, this, [this] {
-      int i = selector->currentIndex();
-      rules.removeAt(i);
-      save(i);
-    });
     connect(&process, &QProcess::finished, this, [this](int rc, QProcess::ExitStatus status) {
       auto error = QString::fromUtf8(process.readAllStandardError()).trimmed();
       if (!rc && status == QProcess::NormalExit) next();
@@ -728,7 +841,7 @@ class Rules final : public QObject {
                    QTime(now.hour(), now.minute())};
     for (const auto &item : rules) {
       auto rule = item.toMap();
-      if (rule.value("enabled").toBool() && matches(rule, previous, current)) run(rule);
+      if (master->isChecked() && rule.value("enabled").toBool() && matches(rule, previous, current)) run(rule);
     }
     previous = current;
   }
@@ -736,6 +849,10 @@ class Rules final : public QObject {
 }  // namespace automation
 
 inline auto addSessionRules(QVBoxLayout *v, QSettings &settings, bool test) {
+  auto *intro = ui::label("启用后，每当状态发生变化，工具箱会从上到下检查所有操作，执行符合当前条件的操作。");
+  intro->setWordWrap(true);
+  v->addWidget(intro);
+  v->addSpacing(18);
   auto *rules = new automation::Rules(v, settings);
   return [rules, test](const llt::SystemSnapshot &snapshot) {
     if (!test) rules->sample(snapshot);

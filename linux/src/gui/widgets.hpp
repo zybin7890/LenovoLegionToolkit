@@ -8,6 +8,8 @@
 #include <QToolButton>
 #include <QFrame>
 #include <QPixmap>
+#include <QPainterPath>
+#include <QComboBox>
 
 namespace ui {
 inline QString str(const std::string& s) { return QString::fromStdString(s); }
@@ -27,10 +29,15 @@ inline QIcon symbol(int index, QColor color) {
   p.setRenderHint(QPainter::Antialiasing);
   p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
   switch (index) {
-    case 0:
-      for (int x : {3, 14})
-        for (int y : {3, 14}) p.drawRoundedRect(x, y, 7, 7, 1, 1);
+    case 0: {
+      QPainterPath home;
+      home.moveTo(2,11); home.lineTo(12,2); home.lineTo(22,11);
+      home.lineTo(21,11); home.lineTo(21,21); home.lineTo(15,21);
+      home.lineTo(15,14); home.lineTo(9,14); home.lineTo(9,21);
+      home.lineTo(3,21); home.lineTo(3,11); home.closeSubpath();
+      p.fillPath(home,color);
       break;
+    }
     case 1:
       p.drawRoundedRect(2, 6, 18, 12, 2, 2);
       p.drawLine(22, 10, 22, 14);
@@ -76,12 +83,46 @@ inline QIcon symbol(int index, QColor color) {
       p.drawLine(20, 20, 20, 16);
       break;
     case 7:
-      for (int i = 0; i < 3; ++i) {
-        const int y = 5 + 7 * i, x = i == 1 ? 16 : 8;
-        p.drawLine(3, y, x - 3, y);
-        p.drawEllipse(x - 2, y - 2, 4, 4);
-        p.drawLine(x + 3, y, 21, y);
+      p.translate(12,12);
+      p.drawEllipse(-8,-8,16,16);
+      p.drawEllipse(-3,-3,6,6);
+      p.setPen(QPen(color,3,Qt::SolidLine,Qt::FlatCap));
+      for (int i=0;i<8;++i) { p.drawLine(0,8,0,11); p.rotate(45); }
+      break;
+    case 9:
+      p.drawRoundedRect(5,9,14,13,2,2); p.drawRect(8,2,8,7);
+      p.drawPoint(10,5); p.drawPoint(14,5);
+      break;
+    case 10:
+      p.drawRoundedRect(5,5,14,14,2,2); p.drawRect(9,9,6,6);
+      for (int i : {8,12,16}) {
+        p.drawLine(i,2,i,5); p.drawLine(i,19,i,22);
+        p.drawLine(2,i,5,i); p.drawLine(19,i,16,i);
       }
+      break;
+    case 11:
+      p.drawRoundedRect(2,4,20,13,2,2); p.drawLine(12,17,12,21); p.drawLine(7,21,17,21);
+      break;
+    case 12:
+      p.drawRoundedRect(2,4,20,16,2,2); p.drawLine(2,15,22,15); p.drawLine(12,15,12,20);
+      break;
+    case 13:
+      p.drawRoundedRect(3,9,18,12,2,2); p.drawArc(7,2,10,14,0,180*16);
+      p.drawLine(12,14,12,16);
+      break;
+    case 14:
+      p.drawRoundedRect(2,6,20,15,2,2); p.drawEllipse(8,9,8,8);
+      p.drawLine(8,3,16,3);
+      break;
+    case 15:
+      p.drawArc(3,3,18,18,125*16,290*16); p.drawLine(12,2,12,11);
+      break;
+    case 16:
+      for (int y : {5,12,19}) { p.drawPoint(3,y); p.drawLine(8,y,21,y); }
+      break;
+    case 17:
+      p.drawLine(13,2,5,13); p.drawLine(5,13,11,13); p.drawLine(11,13,10,22);
+      p.drawLine(10,22,19,10); p.drawLine(19,10,13,10); p.drawLine(13,10,13,2);
       break;
     default:
       p.drawEllipse(3, 3, 18, 18);
@@ -91,6 +132,43 @@ inline QIcon symbol(int index, QColor color) {
   }
   return QIcon(pix);
 }
+
+class Glyph final : public QWidget {
+  int index;
+ public:
+  explicit Glyph(int id) : index(id) { setFixedSize(26,26); }
+  void paintEvent(QPaintEvent*) override {
+    QPainter painter(this);
+    symbol(index,palette().color(QPalette::WindowText)).paint(&painter,rect());
+  }
+};
+
+class RailButton final : public QToolButton {
+ public:
+  int index;
+  explicit RailButton(int i) : index(i) {}
+  void paintEvent(QPaintEvent*) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor tint = palette().color(isChecked() ? QPalette::Highlight : QPalette::WindowText);
+    p.setPen(Qt::NoPen);
+    if (isChecked() || underMouse() || hasFocus()) {
+      p.setBrush(palette().color(QPalette::Base));
+      p.drawRoundedRect(rect(),5,5);
+    }
+    if (isChecked()) {
+      p.setBrush(tint);
+      p.drawRoundedRect(1,height()/2-14,4,28,2,2);
+    }
+    const bool caption = index && height() >= 54;
+    int y = height()/2 - (caption ? 23 : 13);
+    symbol(index,tint).paint(&p,QRect(width()/2-13,y,26,26));
+    if (caption) {
+      p.setPen(tint);
+      p.drawText(QRect(0,y+30,width(),19),Qt::AlignCenter,text());
+    }
+  }
+};
 
 class Toggle final : public QCheckBox {
  public:
@@ -133,16 +211,21 @@ struct Card {
   QLabel *title, *note;
   Card(QVBoxLayout* parent, const QString& text, const QString& hint = {}) {
     box->setObjectName("card");
-    row->setContentsMargins(16, 13, 16, 13);
-    row->setSpacing(10);
+    row->setContentsMargins(19, 15, 19, 15);
+    row->setSpacing(9);
+    box->setMinimumHeight(84);
     auto* left = column(nullptr, 3);
-    left->addWidget(title = label(text));
+    left->addWidget(title = label(text, "cardTitle"));
     title->setWordWrap(true);
     left->addWidget(note = label(hint, "sub"));
     note->setWordWrap(true);
     note->setVisible(!hint.isEmpty());
     row->addLayout(left, 1);
     parent->addWidget(box);
+  }
+  void icon(int id) const {
+    row->insertWidget(0, new Glyph(id));
+    row->insertSpacing(1, 1);
   }
   void hint(const QString& value) const {
     note->setText(value);
@@ -178,24 +261,29 @@ inline void theme(bool dark) {
     QScrollArea {border:0; background:%1;}
     QFrame#card {background:%2; border:1px solid %3; border-radius:5px;}
     QLabel#title {font-size:26px; font-weight:600;}
-    QLabel#group {font-size:22px; font-weight:600; padding:16px 0 12px;}
-    QLabel#sensorTitle,QFrame#card QLabel#body {font-size:15px; font-weight:600;}
-    QLabel#sub {font-size:13px; color:%4;}
+    QLabel#group {font-size:25px; font-weight:600; padding:18px 0 14px;}
+    QLabel#sensorTitle,QLabel#cardTitle {font-size:16px; font-weight:600;}
+    QLabel#sub {font-size:14px; color:%4;}
     QLabel#status {font-size:12px; color:%5;}
     QToolButton {border:0; border-radius:4px; background:transparent; font-size:12px;}
     QToolButton:hover {background:%2;}
     QToolButton:checked {background:%2; color:%5; border-left:4px solid %5; padding-right:4px;}
     QToolButton:focus,QPushButton:focus,QLineEdit:focus {border:1px solid %5;}
-    QPushButton,QComboBox,QSpinBox,QLineEdit {min-height:24px; padding:3px 9px;
-      background:%1; border:1px solid %3; border-radius:4px;}
+    QPushButton,QComboBox,QSpinBox,QLineEdit {min-height:26px; padding:4px 11px;
+      background:%7; border:1px solid %3; border-radius:4px;}
     QPushButton:hover,QComboBox:hover {border-color:%4;}
     QPushButton:pressed {background:%3;}
     QPushButton#primary:enabled {background:%5; color:%6; border-color:%5;}
     QComboBox QAbstractItemView {selection-background-color:%5; selection-color:%6;}
+    QComboBox {padding:6px 12px; font-size:15px;}
+    QScrollBar:vertical {background:transparent; width:8px; margin:0;}
+    QScrollBar::handle:vertical {background:%3; min-height:32px; border-radius:3px;}
+    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+    QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
     QProgressBar {background:%3; border-radius:3px; height:6px;}
     QProgressBar::chunk {background:%5; border-radius:3px;}
   )")
                           .arg(panel.name(), card.name(), dark ? "#414141" : "#e2e2e2",
-                               dark ? "#c6c6c6" : "#616161", accent.name(), contrast.name()));
+                               dark ? "#dedede" : "#616161", accent.name(), contrast.name(), dark ? "#454545" : "#f8f8f8"));
 }
 }  // namespace ui

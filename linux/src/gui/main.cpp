@@ -4,6 +4,10 @@
 #include "extras.hpp"
 #include "llt/machine.h"
 #include <QActionGroup>
+#include <QMouseEvent>
+#include <QSignalBlocker>
+#include <QElapsedTimer>
+#include <QShortcut>
 #include <QMap>
 #include <QFileInfo>
 #include <utility>
@@ -63,7 +67,7 @@ QSpinBox* spin(int lo, int hi, int value) {
 
 struct Readings {
   quint64 total{}, idle{};
-  QString clock, memory, model, capacity, remaining;
+  QString clock, memory, model, capacity, remaining, design, runtime;
   int memoryPct = -1;
 };
 
@@ -100,18 +104,18 @@ Readings readMetrics(const BatteryTelemetry& b) {
   for (QString prefix : {"energy_", "charge_"}) {
     auto full = readValue(path + prefix + "full").toDouble();
     if (full <= 0) continue;
-    auto unit = prefix == "energy_" ? " mWh" : " mAh";
-    auto format = [unit](double n) { return QString::number(qRound64(n / 1000)) + unit; };
-    r.capacity = "满充 " + format(full);
+    auto unit = prefix == "energy_" ? " Wh" : " Ah";
+    auto format = [unit](double n) { return QString::number(n / 1e6, 'f', 2) + unit; };
+    r.capacity = format(full);
     auto design = readValue(path + prefix + "full_design").toDouble();
-    if (design > 0) r.capacity += "    设计 " + format(design);
+    if (design > 0) r.design = format(design);
     bool valid = false;
     auto now = readValue(path + prefix + "now").toDouble(&valid);
     if (valid) {
       r.remaining = format(now);
       auto rate = readValue(path + (prefix == "energy_" ? "power_now" : "current_now")).toDouble();
       if (rate > 0 && b.status == "Discharging")
-        r.remaining += QString("    预计可用 %1 分钟").arg(qRound64(60 * now / rate));
+        r.runtime = QString("%1 分钟").arg(qRound64(60 * now / rate));
     }
     break;
   }
@@ -131,7 +135,7 @@ class Window final : public QWidget {
   bool dark;
   QStackedWidget* pages = new QStackedWidget;
   QButtonGroup* nav = new QButtonGroup(this);
-  QLabel *heading = label("", "title"), *status = label("正在读取设备…", "status");
+  QLabel* heading = label("", "title");
   QLabel* feedback = label("");
   QTimer clearMessage, poll;
   QSystemTrayIcon* tray = new QSystemTrayIcon(this);
@@ -214,15 +218,17 @@ class Window final : public QWidget {
     if (bat.ac_online) info << (*bat.ac_online ? "已接通电源" : "使用电池");
     if (bat.capacity_pct >= 0) info << QString::number(bat.capacity_pct) + "%";
     info << (data.daemon ? "服务已连接" : "本地模式");
-    status->setText(info.join("   ·   "));
-    tray->setToolTip("Lenovo Legion Toolkit\n" + status->text());
+    const auto status = info.join("   ·   ");
+    setWindowTitle("Lenovo Legion Toolkit " LLT_VERSION "    ·    " + status);
+    tray->setToolTip("Lenovo Legion Toolkit\n" + status);
     if (test) QTimer::singleShot(80, this, [this] { runTest(); });
   }
 
   QVBoxLayout* page(const QString& name, QVBoxLayout* rail) {
     int index = pages->count();
-    auto* button = new QToolButton;
-    button->setFixedSize(76, 58);
+    auto* button = new RailButton(index);
+    button->setToolTip(name);
+    button->setFixedSize(76, 68);
     button->setIconSize({24, 24});
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     button->setText(name);
@@ -234,7 +240,7 @@ class Window final : public QWidget {
     scroll->setWidgetResizable(true);
     auto* body = new QWidget;
     body->setObjectName("page");
-    auto* v = column(body);
+    auto* v = column(body, 10);
     v->setAlignment(Qt::AlignTop);
     v->setContentsMargins(0, 0, 12, 18);
     scroll->setWidget(body);
@@ -242,14 +248,21 @@ class Window final : public QWidget {
     connect(button, &QToolButton::clicked, this, [this, index, name] {
       pages->setCurrentIndex(index);
       heading->setText(name);
+      heading->setVisible(index != 0);
+      heading->parentWidget()->layout()->activate();
     });
     return v;
   }
 
   void applyTheme() {
     theme(dark);
-    for (auto* b : nav->buttons())
-      b->setIcon(symbol(nav->id(b), palette().color(QPalette::WindowText)));
+    for (auto* b : findChildren<QPushButton*>()) {
+      auto id = b->property("categoryIcon");
+      if (id.isValid()) b->setIcon(symbol(id.toInt(),qApp->palette().color(QPalette::WindowText)));
+      if (b->accessibleName() == "散热与功耗设置")
+        b->setIcon(symbol(7,qApp->palette().color(QPalette::WindowText)));
+    }
+    for (auto* b : nav->buttons()) b->update();
   }
 
   void layoutGroups() {
@@ -271,6 +284,7 @@ class Window final : public QWidget {
   }
   void resizeEvent(QResizeEvent* e) override {
     QWidget::resizeEvent(e);
+    for (auto* b : nav->buttons()) b->setFixedHeight(std::clamp((height()-62)/9, 45, 76));
     layoutGroups();
   }
   void closeEvent(QCloseEvent* e) override {
@@ -290,6 +304,9 @@ class Window final : public QWidget {
   template <class Read, class Write>
   void toggle(QVBoxLayout* v, QString name, Read read, Write write) {
     Card card(v, name);
+    const QMap<QString, int> icons{{"关机 USB 供电",9},{"触摸板",12},{"Fn 锁定",13},
+                                  {"摄像头供电",14},{"电源按钮指示灯",15},{"屏幕响应时间加速",17}};
+    card.icon(icons.value(name,11));
     auto* b = card.add(new Toggle(name));
     render.emplace_back([=](const SystemSnapshot& s) {
       auto value = read(s);
@@ -306,35 +323,78 @@ class Window final : public QWidget {
     tiles->setSpacing(10);
     v->addWidget(sensors);
     sensors->setVisible(settings.value("sensors", true).toBool());
-    const QStringList headings{"CPU", "GPU", "主板与电池", "内存与磁盘"};
-    std::array<QLabel*, 4> values;
-    std::array<QProgressBar*, 4> bars;
+    const QStringList headings{"CPU", "GPU", "主板", "内存"};
+    struct Meter {
+      QLabel* text;
+      QProgressBar* bar;
+      void set(QString value, int level = -1) const {
+        text->setText(value.isEmpty() ? "—" : value);
+        if (bar) bar->setValue(std::clamp(level, 0, 100));
+      }
+    };
+    std::array<QVBoxLayout*, 4> cols;
     for (int i = 0; i < 4; ++i) {
       panels[i] = new QFrame;
       panels[i]->setObjectName("card");
-      auto* col = column(panels[i], 6);
-      col->setContentsMargins(14, 12, 14, 14);
+      auto* col = cols[i] = column(panels[i], 7);
+      col->setContentsMargins(15, 13, 15, 16);
       col->addWidget(label(headings[i], "sensorTitle"));
-      values[i] = label("", "sub");
-      values[i]->setWordWrap(true);
-      col->addWidget(values[i], 1, Qt::AlignTop);
-      bars[i] = new QProgressBar;
-      bars[i]->setTextVisible(false);
-      bars[i]->setFixedHeight(5);
-      col->addWidget(bars[i]);
     }
-    render.emplace_back([this, values, bars](const SystemSnapshot& s) {
+    auto row = [&](int i, QString name, bool gauge = true) {
+      auto* line = new QHBoxLayout;
+      line->setSpacing(6);
+      cols[i]->addLayout(line);
+      line->addWidget(label(name,"sub"),1);
+      auto* value = label("—");
+      value->setStyleSheet("font-weight:600;");
+      line->addWidget(value);
+      QProgressBar* bar = nullptr;
+      if (gauge) {
+        bar = new QProgressBar;
+        bar->setTextVisible(false);
+        bar->setFixedSize(48,7);
+        bar->setStyleSheet("QProgressBar{background:#dcdcdc;border:0;}QProgressBar::chunk{background:#008aca;}");
+        line->addWidget(bar);
+      }
+      return Meter{value,bar};
+    };
+    auto split = [&](int i, QString title) {
+      auto* line = new QFrame;
+      line->setFrameShape(QFrame::HLine);
+      line->setFixedHeight(1);
+      line->setStyleSheet("background:palette(base);");
+      cols[i]->addSpacing(4);
+      cols[i]->addWidget(line);
+      cols[i]->addWidget(label(title,"sensorTitle"));
+    };
+    auto cpu = row(0,"使用率"), freq = row(0,"核心频率",false);
+    auto fan0 = row(0,"风扇"), temp0 = row(0,"温度");
+    auto gpuStatus = row(1,"工作状态",false), fan1 = row(1,"风扇"), temp1 = row(1,"核心温度");
+    auto tasks = row(1,"占用进程",false);
+    auto fan2 = row(2,"风扇"), temp2 = row(2,"温度");
+    split(2,"电池");
+    auto ac = row(2,"状态",false), level = row(2,"电量");
+    auto ram = row(3,"使用率"), used = row(3,"容量",false);
+    split(3,"磁盘");
+    auto disk = row(3,"最高温度");
+    for (auto* col : cols) col->addStretch();
+    render.emplace_back([=, this](const SystemSnapshot& s) {
       auto pct = [](int n) { return n < 0 ? QString("—") : QString::number(n) + "%"; };
-      QStringList rows[4];
-      rows[0] << "使用率    " + pct(cpuPct);
-      if (!metrics.clock.isEmpty()) rows[0] << "频率    " + metrics.clock;
-      for (const auto& gpu : s.gpu.devices)
-        rows[1] << str(gpu.vendor_name + "    " + gpu.power_state);
+      cpu.set(pct(cpuPct),cpuPct);
+      freq.set(metrics.clock);
+      ram.set(pct(metrics.memoryPct),metrics.memoryPct);
+      used.set(metrics.memory);
       const auto& b = s.battery;
-      if (b.ac_online) rows[2] << (*b.ac_online ? "已接通电源" : "使用电池");
-      if (b.present) rows[2] << "电量    " + pct(b.capacity_pct);
-      if (!metrics.memory.isEmpty()) rows[3] << metrics.memory;
-      std::array<int, 4> levels{cpuPct, -1, b.capacity_pct, metrics.memoryPct};
+      ac.set(b.ac_online ? (*b.ac_online ? "已接通电源" : "使用电池") :
+             b.status == "Discharging" ? "放电中" : "—");
+      level.set(pct(b.capacity_pct),b.capacity_pct);
+      QString state;
+      for (const auto& dev : s.gpu.devices) {
+        state = str(dev.power_state);
+        if (dev.vendor_id == "0x10de") break;
+      }
+      gpuStatus.set(state);
+      tasks.set(QString::number(s.gpu.blockers.size()));
       std::array<std::optional<double>, 4> hottest{};
       for (const auto& t : s.thermals.temps) {
         auto name = str(t.hwmon_name + " " + t.label).toLower();
@@ -343,38 +403,43 @@ class Window final : public QWidget {
                 name.contains("coretemp") || name.contains("k10temp") || name.contains("cpu") ? 0 : 2;
         if (!hottest[i] || t.celsius > *hottest[i]) hottest[i] = t.celsius;
       }
+      std::array<Meter, 3> fans{fan0,fan1,fan2};
+      for (auto m : fans) m.set({});
       for (const auto& f : s.thermals.fans) {
         auto name = str(f.label).toLower();
         int i = name.contains("gpu") ? 1 : name.contains("cpu") ? 0 : 2;
-        if (rows[i].size() < 4) rows[i] << str(f.label) + QString("    %1 RPM").arg(f.rpm);
+        fans[i].set(QString::number(f.rpm) + " RPM",
+                    f.max_rpm.value_or(0) > 0 ? 100*f.rpm / *f.max_rpm : -1);
       }
-      if (hottest[1]) levels[1] = std::clamp(qRound(*hottest[1]), 0, 100);
-      for (int i = 0; i < 4; ++i) {
-        if (hottest[i]) rows[i] << QString(i == 3 ? "磁盘最高温度    %1 °C" : "最高温度    %1 °C")
-                                      .arg(*hottest[i], 0, 'f', 0);
-        values[i]->setText(rows[i].isEmpty() ? "暂无读数" : rows[i].join('\n'));
-        bars[i]->setVisible(levels[i] >= 0);
-        bars[i]->setValue(levels[i]);
-      }
+      std::array<Meter, 4> temperatures{temp0,temp1,temp2,disk};
+      for (int i=0; i<4; ++i)
+        temperatures[i].set(hottest[i] ? QString::number(*hottest[i], 'f', 0)+" °C" : "—",
+                            qRound(hottest[i].value_or(0)));
     });
     groups = new QGridLayout;
-    groups->setSpacing(16);
+    groups->setSpacing(20);
     v->addLayout(groups);
     const QStringList titles{"电源", "显卡", "显示", "其他"};
     std::array<QVBoxLayout*, 4> boxes;
     for (int i = 0; i < 4; i++) {
       sections[i] = new QWidget;
-      boxes[i] = column(sections[i]);
+      boxes[i] = column(sections[i], 10);
       boxes[i]->addWidget(label(titles[i], "group"));
     }
     layoutGroups();
     auto [power, gpu, display, other] = boxes;
     Card mode(power, "性能模式");
-    auto* custom = mode.add(new QPushButton("⚙"));
+    mode.icon(3);
+    auto* custom = mode.add(new QPushButton);
+    custom->setFixedSize(43,43);
+    custom->setIcon(symbol(7,palette().color(QPalette::WindowText)));
+    custom->setIconSize({22,22});
     custom->setAccessibleName("散热与功耗设置");
     custom->setToolTip(custom->accessibleName());
     connect(custom, &QPushButton::clicked, this, [this] { nav->button(3)->click(); });
     profile = mode.add(new QComboBox);
+    profile->setMinimumWidth(154);
+    profile->setMinimumHeight(43);
     profile->setPlaceholderText("不可用");
     addModes(profile);
     connect(profile, &QComboBox::activated, this,
@@ -404,7 +469,10 @@ class Window final : public QWidget {
       }
     });
     Card chargeMode(power, "电池模式", "选择电池的充电方式。");
+    chargeMode.icon(1);
     auto* charge = chargeMode.add(new QComboBox);
+    charge->setMinimumWidth(154);
+    charge->setMinimumHeight(43);
     charge->addItems({"正常充电", "养护模式", "快速充电"});
     charge->setPlaceholderText("不可用");
     render.emplace_back([charge](const SystemSnapshot& s) {
@@ -435,7 +503,10 @@ class Window final : public QWidget {
     };
     hw(power, "关机 USB 供电", HardwareSwitch::UsbCharging, &HardwareSwitchesState::usb_charging);
     Card graphics(gpu, "显卡工作模式"), chips(gpu, "图形设备"), blockers(gpu, "独显占用进程");
+    graphics.icon(10); chips.icon(11); blockers.icon(16);
     auto* gpuMode = graphics.add(new QComboBox);
+    gpuMode->setMinimumWidth(154);
+    gpuMode->setMinimumHeight(43);
     gpuMode->addItems({"混合模式", "独显直连"});
     gpuMode->setPlaceholderText("只读");
     connect(gpuMode, &QComboBox::activated, this, [this, gpuMode](int i) {
@@ -460,6 +531,7 @@ class Window final : public QWidget {
       blockers.hint(tasks.isEmpty() ? "未检测到占用" : tasks.join('\n'));
     });
     Card screen(display, "分辨率和刷新率");
+    screen.icon(11);
     render.emplace_back([this, screen](const auto&) {
       auto* out = this->screen();
       if (!out) return;
@@ -493,11 +565,65 @@ class Window final : public QWidget {
   }
 
   void battery(QVBoxLayout* v) {
-    Card meter(v, "电池状态");
-    auto* bar = meter.add(new QProgressBar);
-    bar->setTextVisible(false);
-    bar->setFixedSize(150, 7);
-    v->addWidget(label("充电设置", "group"));
+    class BatteryIcon final : public QWidget {
+     public:
+      int level = -1;
+      void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.scale(width() / 120., height() / 120.);
+        const QColor ink = palette().color(QPalette::WindowText);
+        p.setPen(QPen(ink, 7.5));
+        p.drawRoundedRect(QRectF(13.75, 33.75, 82.5, 52.5), 11, 11);
+        p.setPen(Qt::NoPen);
+        p.setBrush(ink);
+        p.drawRoundedRect(QRectF(96, 50, 14, 20), 5, 5);
+        if (level > 0)
+          p.drawRoundedRect(QRectF(25, 45, 60 * std::min(level, 100) / 100., 30), 4, 4);
+      }
+    };
+    v->setSpacing(10);
+    auto* header = new QHBoxLayout;
+    header->setSpacing(20);
+    auto* icon = new BatteryIcon;
+    icon->setFixedSize(120, 120);
+    header->addWidget(icon);
+    auto* text = column(nullptr, 4);
+    auto* percent = label("—");
+    percent->setStyleSheet("font-size:40px;font-weight:600;");
+    auto* detail = label("", "sub");
+    detail->setStyleSheet("font-size:20px;font-weight:500;");
+    detail->setWordWrap(true);
+    text->addWidget(percent);
+    text->addWidget(detail);
+    header->addLayout(text, 1);
+    header->setAlignment(text, Qt::AlignVCenter);
+    v->addLayout(header);
+    v->addSpacing(16);
+    auto value = [v](QString title, QString hint) {
+      Card card(v, title, hint);
+      card.box->setMinimumHeight(90);
+      auto* output = card.add(label("—"));
+      output->setStyleSheet("font-size:17px;");
+      output->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+      output->setTextInteractionFlags(Qt::TextSelectableByMouse);
+      return output;
+    };
+    auto* temp = value("电池温度", "当前电池温度。");
+    v->addSpacing(10);
+    auto* rate = value("电池充放电功率", "【+】为电池充电，【-】为电池放电。");
+    auto* minimum = value("最小放电功率", "电池在充电(+)或放电(-)时的最小功率。");
+    auto* maximum = value("最大放电功率", "电池在充电(+)或放电(-)时的最大功率。");
+    auto* remaining = value("当前容量", "当前电池容量。");
+    auto* capacity = value("满电容量", "当电池充满电时的容量。");
+    auto* design = value("设计容量", "电池设计容量。");
+    auto* health = value("电池健康度", "满电容量占设计容量的百分比。");
+    auto* duration = value("电池使用时间", "本次断开电源后，工具箱监测到的使用时长。");
+    auto* cycles = value("循环次数", "电池充放电循环次数。");
+    auto* model = value("制造商与型号", "电池制造商与型号。");
+    auto* voltage = value("电池电压", "当前电池电压。");
+    auto* charge = value("充电方式", "当前电池充电方式。");
+    v->addSpacing(10);
     Card thresholds(v, "充电阈值");
     auto *start = thresholds.add(spin(0, 99, 0)), *end = thresholds.add(spin(1, 100, 100));
     start->setSuffix("%");
@@ -513,47 +639,58 @@ class Window final : public QWidget {
       }
       updateData([a, b](auto& c) { return c.set_charge_thresholds(a, b); });
     });
-    v->addWidget(label("电池信息", "group"));
-    Card rate(v, "放电功率"), duration(v, "本次使用电池时长");
-    render.emplace_back([rate, duration, since = QElapsedTimer{}, low = 0., high = 0.]
-                        (const SystemSnapshot& s) mutable {
+    render.emplace_back([=, this, initialized = false, since = QElapsedTimer{},
+                         previous = std::string{}, low = 0., high = 0.](const SystemSnapshot& s) mutable {
       const auto& b = s.battery;
-      if (!b.present || b.status != "Discharging") {
+      icon->level = b.capacity_pct;
+      icon->update();
+      percent->setText(b.capacity_pct < 0 ? "—" : QString::number(b.capacity_pct) + "%");
+      const bool discharging = b.status == "Discharging";
+      QString desc;
+      if (!b.present) desc = "未检测到电池";
+      else if (discharging)
+        desc = metrics.runtime.isEmpty() ? "正在使用电池" : "预估剩余时间：" + metrics.runtime;
+      else if (b.status == "Charging") desc = "已插入电源适配器，充电中...";
+      else if (b.status == "Full") desc = "已充满";
+      else if (b.ac_online.value_or(false)) desc = "已插入电源适配器，未充电...";
+      else desc = b.status == "Not charging" ? "未充电" : "电池状态未知";
+      detail->setText(desc);
+      detail->setToolTip(str(b.name));
+      auto show = [](QLabel* field, const QString& reading) {
+        field->setText(reading.isEmpty() ? QStringLiteral("—") : reading);
+      };
+      show(temp, b.has_temp ? QString::number(b.temp_celsius, 'f', 1) + " °C" : QString{});
+      show(remaining, metrics.remaining);
+      show(capacity, metrics.capacity);
+      show(design, metrics.design);
+      show(model, metrics.model);
+      show(health, b.health_pct >= 0 ? QString::number(b.health_pct, 'f', 1) + "%" : QString{});
+      show(cycles, b.cycle_count >= 0 ? QString::number(b.cycle_count) : QString{});
+      show(voltage, b.voltage_volts > 0 ? QString::number(b.voltage_volts, 'f', 2) + " V" : QString{});
+      show(charge, b.charge_type ? str(*b.charge_type) : QString{});
+      if (b.present && discharging) {
+        if (!since.isValid()) since.start();
+        auto seconds = since.elapsed() / 1000;
+        duration->setText(QString("%1 小时 %2 分钟").arg(seconds / 3600).arg(seconds / 60 % 60));
+      } else {
         since.invalidate();
-        low = high = 0;
-        rate.hint("未放电");
-        duration.hint("—");
-        return;
+        duration->setText("—");
       }
-      if (!since.isValid()) since.start();
-      auto seconds = since.elapsed() / 1000;
-      duration.hint(QString("%1 小时 %2 分钟（从工具箱开始监测时计）")
-                        .arg(seconds / 3600).arg(seconds / 60 % 60));
-      const double watts = std::abs(b.power_watts);
-      if (watts == 0) {
-        rate.hint("暂未检测到放电功率");
-        return;
+      if (!b.present || b.status == "Unknown" || (b.power_watts == 0 && (discharging || b.status == "Charging"))) {
+        for (auto* field : {rate, minimum, maximum}) field->setText("—");
+        previous.clear();
+      } else {
+        double watts = std::abs(b.power_watts);
+        if (discharging) watts = -watts;
+        if (previous != b.status) low = high = watts;
+        previous = b.status;
+        low = std::min(low, watts);
+        high = std::max(high, watts);
+        auto formatted = [](double w) { return QString::number(w, 'f', 2) + " W"; };
+        rate->setText(formatted(watts));
+        minimum->setText(formatted(low));
+        maximum->setText(formatted(high));
       }
-      low = low > 0 ? std::min(low, watts) : watts;
-      high = std::max(high, watts);
-      rate.hint(QString("当前 %1 W    最低 %2 W    最高 %3 W")
-                    .arg(watts, 0, 'f', 2).arg(low, 0, 'f', 2).arg(high, 0, 'f', 2));
-    });
-    Card model(v, "制造商与型号"), capacity(v, "电池容量"), remaining(v, "剩余容量");
-    render.emplace_back([this, model, capacity, remaining](const SystemSnapshot&) {
-      model.hint(metrics.model.isEmpty() ? "无数据" : metrics.model);
-      capacity.hint(metrics.capacity.isEmpty() ? "无数据" : metrics.capacity);
-      remaining.hint(metrics.remaining.isEmpty() ? "无数据" : metrics.remaining);
-    });
-    Card health(v, "电池健康度"), stats(v, "实时读数"), charge(v, "充电方式");
-    render.emplace_back([=, initialized = false](const SystemSnapshot& s) mutable {
-      const auto& b = s.battery;
-      bar->setVisible(b.capacity_pct >= 0);
-      bar->setValue(b.capacity_pct);
-      QStringList parts;
-      if (b.capacity_pct >= 0) parts << QString::number(b.capacity_pct) + "%";
-      if (b.present) parts << str(b.name) << str(b.status);
-      meter.hint(b.present ? parts.join("   ·   ") : "未检测到电池");
       const bool valid = b.charge_start_threshold && b.charge_end_threshold;
       thresholds.box->setEnabled(valid);
       if (valid && !initialized) {
@@ -565,110 +702,161 @@ class Window final : public QWidget {
                                   .arg(*b.charge_start_threshold)
                                   .arg(*b.charge_end_threshold)
                             : "未检测到阈值接口");
-      QStringList metrics, history;
-      if (b.cycle_count >= 0) history << QString("循环 %1 次").arg(b.cycle_count);
-      if (b.health_pct >= 0) history << QString::number(b.health_pct, 'f', 1) + "%";
-      if (b.voltage_volts > 0) metrics << QString::number(b.voltage_volts, 'f', 2) + " V";
-      if (b.present && b.power_watts != 0) metrics << QString::number(b.power_watts, 'f', 1) + " W";
-      if (b.has_temp) metrics << QString::number(b.temp_celsius, 'f', 1) + " °C";
-      health.hint(history.isEmpty() ? "无数据" : history.join("   ·   "));
-      stats.hint(metrics.isEmpty() ? "无数据" : metrics.join("   ·   "));
-      charge.hint(b.charge_type ? str(*b.charge_type) : "无数据");
     });
   }
-
   void keyboard(QVBoxLayout* v) {
     Card level(v, "亮度");
+    level.box->setMinimumHeight(62);
+    level.row->insertWidget(0, label("☼"));
+    level.row->itemAt(0)->widget()->setStyleSheet("font-size:26px;");
     auto* slider = level.add(new QSlider(Qt::Horizontal));
-    slider->setMinimumWidth(160);
+    slider->setFixedSize(202, 30);
     slider->setTickPosition(QSlider::TicksBelow);
-    auto* apply = level.add(new QPushButton("应用"));
-    connect(apply, &QPushButton::clicked, this, [this, slider] {
+    slider->setStyleSheet("QSlider::groove:horizontal{height:4px;background:#494a4b;border-radius:2px;}"
+                          "QSlider::handle:horizontal{width:16px;margin:-6px 0;background:#0067c0;border-radius:8px;}");
+    auto* presets = new QMenu(slider);
+    slider->setContextMenuPolicy(Qt::CustomContextMenu);
+    slider->setToolTip("拖动调整亮度，右键选择预设");
+    connect(slider, &QSlider::customContextMenuRequested, this,
+            [=](QPoint p) { presets->popup(slider->mapToGlobal(p)); });
+    connect(slider, &QSlider::valueChanged, this, [this, slider](int n) {
+      if (!slider->isSliderDown()) updateData([n](auto& c) { return c.set_kbd_brightness(n); });
+    });
+    connect(slider, &QSlider::sliderReleased, this, [this, slider] {
       updateData([n = slider->value()](auto& c) { return c.set_kbd_brightness(n); });
     });
     for (auto [text, value] : std::initializer_list<std::pair<const char*, KbdPreset>>{
              {"关闭", KbdPreset::Off}, {"低", KbdPreset::Low}, {"高", KbdPreset::High}}) {
-      auto* b = level.add(new QPushButton(text));
-      connect(b, &QPushButton::clicked, this, [this, value, slider] {
-        slider->setProperty("dirty", false);
+      presets->addAction(text, this, [this, value] {
         updateData([value](auto& c) { return c.set_kbd_preset(value); });
       });
     }
-    connect(slider, &QSlider::valueChanged, this, [slider] { slider->setProperty("dirty", true); });
-
+    v->addSpacing(18);
     auto* profiles = new QButtonGroup(this);
     auto* bar = new QHBoxLayout;
+    bar->setSpacing(8);
     v->addLayout(bar);
     for (int i = 1; i <= 6; ++i) {
       auto* b = new QPushButton(QString::number(i));
       b->setAccessibleName(QString("灯光配置 %1").arg(i));
       b->setCheckable(true);
-      b->setStyleSheet("QPushButton:checked {background:palette(highlight); color:palette(highlighted-text)}");
+      b->setFixedHeight(36);
+      b->setStyleSheet("QPushButton {background:palette(button); font-size:15px;}"
+                       "QPushButton:hover {border-color:#777;} QPushButton:checked {background:#0067c0;color:white;}");
       profiles->addButton(b, i);
       bar->addWidget(b, 1);
     }
+    v->addSpacing(38);
 
-    // The sysfs backend exposes four zones. Keys in the same zone always move together.
-    auto* board = new QFrame;
-    board->setObjectName("card");
-    board->setMinimumHeight(200);
-    auto* layout = new QHBoxLayout(board);
-    auto* keyboardRows = new QVBoxLayout;
-    auto* numpad = new QGridLayout;
-    layout->addLayout(keyboardRows, 15);
-    layout->addLayout(numpad, 4);
-    numpad->setSpacing(3);
-    layout->setContentsMargins(14, 22, 14, 22);
-    keyboardRows->setSpacing(4);
+    class KeyboardView final : public QWidget {
+      struct Lamp { QRectF rect; int hue; int zone; };
+      QList<Lamp> lamps;
+      QRectF area() const {
+        double w = qMin(width() * 0.76, height() * 1262.0 / 694);
+        return {(width()-w)/2, 0, w, w * 694 / 1262};
+      }
+     public:
+      std::array<QPushButton*, 4> zones{};
+      bool example = false;
+      KeyboardView() {
+        auto policy = QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        policy.setHeightForWidth(true);
+        setSizePolicy(policy);
+        setMinimumHeight(210);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip("点击键帽切换分区，示意图中的灯条不单独控制");
+        auto lamp = [this](int x, int y, int w, int h, int hue) {
+          lamps.append(Lamp{QRectF(x,y,w,h), hue, std::clamp((x+w/2-125)/253, 0, 3)});
+        };
+        lamp(989,53,178,49,241);
+        lamp(99,143,172,31,74); lamp(277,143,173,31,125);
+        lamp(813,143,173,31,248); lamp(992,143,172,31,2);
+        int side[]{46,33,33,54,263,268,0,318};
+        for (int i=0; i<8; ++i) lamp(i<4?55:1171, 180+91*(i%2)+246*((i/2)%2),37,84,side[i]);
+        int strip[]{93,155,231,253,265,271};
+        for (int i=0; i<6; ++i) lamp(99+179*i,607,172,31,strip[i]);
+        int top[]{220,217,214,210,207,204,198,190,181,170,136,115,100,93,86,81,79,76,74,73,70};
+        for (int i=0; i<21; ++i) lamp(123+qRound(49.4*i),205,44,37,top[i]);
+        auto row = [&](int y, std::initializer_list<int> hues, std::initializer_list<int> widths) {
+          int x=123, i=0;
+          for (int hue : hues) {
+            int w = i < int(widths.size()) ? widths.begin()[i] : 50;
+            if (hue>=0) lamp(x,y,w,50,hue);
+            x+=w+6;
+            ++i;
+          }
+        };
+        row(248,{222,220,220,217,217,215,213,210,197,181,119,101,87,76,72,68,66,63},
+                 {38,50,50,50,50,50,50,50,50,50,50,50,50,50,80});
+        row(304,{229,228,225,224,221,219,218,211,204,195,114,88,71,65,61,60,60},{69});
+        row(359,{237,233,230,228,227,223,220,217,212,54,54,54,54,54,54,53},
+                 {87,50,50,50,50,50,50,50,50,50,50,50,50,86});
+        row(415,{239,239,238,237,236,234,234,245,260,348,18,35,40,42,44},
+                 {115,50,50,50,50,50,50,50,50,50,50,50,115});
+        row(471,{244,244,244,247,250,334,0,-1,32,-1,40,43},
+                 {59,50,50,50,273,50,50,50,50,50,105});
+        lamp(1090,304,50,105,54); lamp(1090,415,50,105,42);
+        for(int i=0;i<3;++i) lamp(746+56*i,526,50,50,15+6*i);
+      }
+      void resizeEvent(QResizeEvent*) override {
+        const int desired = heightForWidth(width());
+        if (minimumHeight() != desired) setMinimumHeight(desired);
+        int y=0;
+        for(auto* b : findChildren<QPushButton*>()) {
+          b->move(qMin(width()-44, int(area().right()+width()*0.04)), y);
+          y+=43;
+        }
+      }
+      int heightForWidth(int w) const override { return std::max(210,qRound(w*0.76*694/1262)); }
+      QSize sizeHint() const override { return {900,heightForWidth(900)}; }
+      void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        auto a=area();
+        p.translate(a.topLeft());
+        p.scale(a.width()/1262,a.width()/1262);
+        const QColor edge = palette().color(QPalette::WindowText).lightness()>128 ? QColor("#404143") : QColor("#d8d8d8");
+        p.setPen(QPen(edge,3));
+        p.drawRoundedRect(QRectF(2,2,1258,690),13,13);
+        p.setPen(Qt::NoPen);
+        for(auto& l : lamps) {
+          auto* zone=zones[l.zone];
+          QColor c=example ? QColor::fromHsv(l.hue,235,250) : zone->property("color").value<QColor>();
+          p.setBrush(edge);
+          p.drawRoundedRect(l.rect,7,7);
+          p.setBrush(zone->isChecked() ? c : c.darker(350));
+          p.drawRoundedRect(l.rect.adjusted(6,6,-6,-6),3,3);
+        }
+      }
+      void mousePressEvent(QMouseEvent* e) override {
+        if(e->button()!=Qt::LeftButton) return;
+        auto a=area();
+        auto point=(e->position()-a.topLeft()) * (1262/a.width());
+        for(auto& l : lamps) if(l.rect.contains(point)) { zones[l.zone]->click(); break; }
+      }
+    };
+    auto* board = new KeyboardView;
     v->addWidget(board);
-    const QStringList rows{
-        "Esc F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Prt Ins Del ▶ ■ ◀ ▶",
-        "~ 1 2 3 4 5 6 7 8 9 0 - = ⌫ Num / * -",
-        "Tab Q W E R T Y U I O P [ ] \\ 7 8 9 +",
-        "Caps A S D F G H J K L ; ' Enter 4 5 6 +",
-        "Shift Z X C V B N M , . / Shift 1 2 3 ↵",
-        "Ctrl Fn Win Alt Space Alt Ctrl ← ↑ ↓ → 0 . ↵"};
-    std::array<QList<QPushButton*>, 4> keys;
     Card select(v, "目标区域", "点击任意键可选择或取消整个分区。");
-    std::array<QPushButton*, 4> zones;
-    for (int i = 0; i < 4; ++i) {
-      zones[i] = select.add(new QPushButton(QString::number(i + 1)));
-      zones[i]->setAccessibleName(QString("第 %1 区").arg(i + 1));
+    auto& zones = board->zones;
+    for (int i=0; i<4; ++i) {
+      zones[i]=select.add(new QPushButton(QString::number(i+1)));
+      zones[i]->setFixedWidth(42);
+      zones[i]->setAccessibleName(QString("第 %1 区").arg(i+1));
       zones[i]->setCheckable(true);
       zones[i]->setChecked(true);
     }
-    int r = 0;
-    for (auto row : rows) {
-      auto* line = new QHBoxLayout;
-      line->setSpacing(3);
-      keyboardRows->addLayout(line);
-      const auto caps = row.split(' ');
-      for (int j = 0; j < caps.size(); ++j) {
-        auto cap = caps.at(j);
-        const int col = j - (caps.size() - (r == 5 ? 3 : 4));
-        if ((r == 3 || r == 5) && col == (r == 5 ? 2 : 3)) continue;
-        const int i = col >= 0 ? 3 : j * 3 / (caps.size() - (r == 5 ? 3 : 4));
-        auto* key = new QPushButton(cap);
-        key->setFocusPolicy(Qt::NoFocus);
-        key->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
-        key->setCursor(Qt::PointingHandCursor);
-        key->setToolTip(QString("%1 · 第 %2 区").arg(cap).arg(i + 1));
-        if (col < 0) {
-          line->addWidget(key, cap == "Space" ? 5 : (cap.size() > 3 || cap == "⌫" ? 2 : 1));
-        } else {
-          numpad->addWidget(key, r, r == 5 && col == 1 ? 2 : col,
-                            col == 3 && (r == 2 || r == 4) ? 2 : 1, r == 5 && col == 0 ? 2 : 1);
-        }
-        keys[i].append(key);
-        connect(key, &QPushButton::clicked, zones[i], &QPushButton::toggle);
-      }
-      ++r;
+    for(int i=0; i<3; ++i) {
+      auto* tool=new QPushButton(QStringList{"☑","☐","⟳"}.at(i),board);
+      auto name=QStringList{"全选","取消全选","反选"}.at(i);
+      tool->setToolTip(name);
+      tool->setAccessibleName(name);
+      tool->setFixedSize(44,35);
+      tool->setStyleSheet("font-size:21px;background:palette(button);padding:0;");
+      connect(tool,&QPushButton::clicked,this,[=] {
+        for(auto* b:zones) b->setChecked(i==2?!b->isChecked():i==0);
+      });
     }
-    auto* all = select.add(new QPushButton("全选"));
-    auto* none = select.add(new QPushButton("取消全选"));
-    connect(all, &QPushButton::clicked, this, [zones] { for (auto* b : zones) b->setChecked(true); });
-    connect(none, &QPushButton::clicked, this, [zones] { for (auto* b : zones) b->setChecked(false); });
-
     Card effect(v, "静态灯效", "颜色按四区配置。保存到本机后，可单独应用到键盘。");
     auto* color = effect.add(new QPushButton("设置颜色"));
     auto* gradient = effect.add(new QPushButton("渐变配色"));
@@ -686,7 +874,7 @@ class Window final : public QWidget {
                          .arg(c.name(), c.lightness() < 126 ? "white" : "black",
                               selected ? "palette(highlight)" : "transparent");
         zones[i]->setStyleSheet(style);
-        for (auto* key : keys[i]) key->setStyleSheet(style);
+        board->update();
       }
       color->setEnabled(count > 0);
       gradient->setEnabled(count > 1);
@@ -710,6 +898,7 @@ class Window final : public QWidget {
                                                mix(start.blue(), end.blue())));
       }
       repaintZones();
+      board->example = false; board->update();
       effect.hint("预览已更新，切换配置前请先保存。");
     };
     connect(color, &QPushButton::clicked, this, [=] { recolor(false); });
@@ -717,6 +906,7 @@ class Window final : public QWidget {
     auto load = [=, this](int index) {
       auto saved = settings.value(QString("lighting/profile%1").arg(index)).toStringList();
       for (int i = 0; i < 4; ++i) {
+        board->example = saved.isEmpty() && !snapshot.keyboard.supports_rgb_zones;
         auto z = snapshot.keyboard.zones[i];
         QColor c(saved.value(i));
         if (!c.isValid()) c = snapshot.keyboard.supports_rgb_zones
@@ -728,6 +918,7 @@ class Window final : public QWidget {
     };
     connect(profiles, &QButtonGroup::idClicked, this, load);
     connect(save, &QPushButton::clicked, this, [=, this] {
+      board->example = false; board->update();
       QStringList saved;
       for (auto* b : zones) saved << b->property("color").value<QColor>().name();
       int index = profiles->checkedId();
@@ -747,14 +938,12 @@ class Window final : public QWidget {
     render.emplace_back([=, this, first = true](const SystemSnapshot& s) mutable {
       const auto& k = s.keyboard;
       level.box->setEnabled(k.available);
-      level.hint(k.available ? QString("当前 %1 / %2").arg(k.brightness).arg(k.max_brightness)
-                             : "未发现键盘背光设备");
-      if (k.available) {
+      level.box->setToolTip(k.available ? QString("当前 %1 / %2").arg(k.brightness).arg(k.max_brightness)
+                                      : "未发现键盘背光设备");
+      if (k.available && !slider->isSliderDown()) {
+        QSignalBlocker block(slider);
         slider->setRange(0, k.max_brightness);
-        if (!slider->property("dirty").toBool() || slider->value() == k.brightness) {
-          slider->setValue(k.brightness);
-          slider->setProperty("dirty", false);
-        }
+        slider->setValue(k.brightness);
       }
       write->setEnabled(k.supports_rgb_zones);
       write->setText(k.supports_rgb_zones ? "应用" : "无四区接口");
@@ -766,6 +955,7 @@ class Window final : public QWidget {
       }
     });
   }
+
 
 
   void cooling(QVBoxLayout* v) {
@@ -890,7 +1080,40 @@ class Window final : public QWidget {
   }
 
   void preferences(QVBoxLayout* v) {
-    v->addWidget(label("外观", "group"));
+    auto* layout = new QHBoxLayout;
+    layout->setSpacing(28);
+    v->addSpacing(14);
+    v->addLayout(layout);
+    auto* tabs = column(nullptr, 5);
+    layout->addLayout(tabs);
+    auto* content = new QStackedWidget;
+    layout->addWidget(content, 1);
+    auto* categories = new QButtonGroup(content);
+    auto category = [&](QString title, int icon) {
+      auto* button = new QPushButton(title);
+      button->setIcon(symbol(icon, qApp->palette().color(QPalette::WindowText)));
+      button->setProperty("categoryIcon", icon);
+      button->setIconSize({20,20});
+      button->setMinimumWidth(148);
+      button->setCheckable(true);
+      button->setStyleSheet("QPushButton{text-align:left;min-height:44px;background:transparent;"
+                            "border:0;border-left:4px solid transparent;padding-left:13px;}"
+                            "QPushButton:checked{background:palette(button);border-left-color:palette(highlight);}"
+                            "QPushButton:hover{background:palette(button);}");
+      tabs->addWidget(button);
+      auto* page = new QWidget;
+      int index = content->addWidget(page);
+      categories->addButton(button,index);
+      connect(button,&QPushButton::clicked,content,[content,index]{ content->setCurrentIndex(index); });
+      auto* group = column(page,10);
+      group->setAlignment(Qt::AlignTop);
+      return group;
+    };
+    auto* app = category("应用行为",0);
+    auto* appearance = category("外观",11);
+    tabs->addStretch();
+    categories->button(0)->setChecked(true);
+    v = appearance;
     auto* showSensors = Card(v, "在主页显示传感器").add(new Toggle("显示传感器"));
     showSensors->setChecked(!sensors->isHidden());
     connect(showSensors, &Toggle::clicked, this, [this](bool on) {
@@ -904,7 +1127,7 @@ class Window final : public QWidget {
       applyTheme();
       if (!test) settings.setValue("dark", dark);
     });
-    v->addWidget(label("应用行为", "group"));
+    v = app;
     auto* minimize =
         Card(v, "关闭时最小化到系统托盘", "仅在桌面托盘可用时生效").add(new Toggle("最小化到托盘"));
     minimize->setChecked(settings.value("tray", true).toBool());
@@ -928,6 +1151,29 @@ class Window final : public QWidget {
         login->setChecked(!value);
         showMessage("无法更新自动启动文件", true);
       }
+    });
+    auto setting = [this,v](QString title, QString hint, QString key, int icon, auto apply) {
+      Card card(v,title,hint);
+      card.icon(icon);
+      auto* toggle = card.add(new Toggle(title));
+      toggle->setChecked(settings.value(key,false).toBool());
+      if (toggle->isChecked() && !test) apply(true);
+      connect(toggle,&Toggle::clicked,this,[this,key,apply](bool on) {
+        if (!test) settings.setValue(key,on);
+        apply(on);
+      });
+    };
+    setting("锁定窗口大小","阻止调整窗口大小。","lockSize",13,[this](bool on) {
+      if (on) setFixedSize(size());
+      else {
+        setMinimumSize(650,600);
+        setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
+      }
+    });
+    setting("窗口置顶","请求窗口管理器将工具箱保持在其他窗口上方。","onTop",11,[this](bool on) {
+      const bool visible = isVisible();
+      setWindowFlag(Qt::WindowStaysOnTopHint,on);
+      if (visible) show();
     });
     auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
     rate->setSuffix(" s");
@@ -958,11 +1204,14 @@ class Window final : public QWidget {
     ok &= autoEnabled->isChecked() != previous;
     autoEnabled->click();
     nav->button(7)->click();
+    for (auto* b : pages->currentWidget()->findChildren<QPushButton*>())
+      if (b->text() == "外观") b->click();
+    ok &= themeToggle->isVisible();
     themeToggle->click();
     ok &= dark == themeToggle->isChecked();
     themeToggle->click();
     nav->button(0)->click();
-    if (!qEnvironmentVariableIsEmpty("LLT_SCREENSHOT")) resize(1360, 850);
+    if (!qEnvironmentVariableIsEmpty("LLT_SCREENSHOT")) resize(1480, 870);
     QTimer::singleShot(100, this, [this, ok] {
       auto path = qEnvironmentVariable("LLT_SCREENSHOT");
       bool passed = ok && (path.isEmpty() || grab().save(path));
@@ -970,6 +1219,9 @@ class Window final : public QWidget {
         const QStringList names{"home", "battery", "keyboard", "cooling", "rules", "macro"};
         for (int i : {1, 2, 4, 5}) {
           nav->button(i)->click();
+          // Let the scroll area settle after height-for-width widgets receive their new width.
+          QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+          QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
           passed &= grab().save(QFileInfo(path).absolutePath() + "/" + QFileInfo(path).completeBaseName()
                                 + "-" + names[i] + ".png");
         }
@@ -986,25 +1238,26 @@ class Window final : public QWidget {
   explicit Window(bool selfTest) : test(selfTest), dark(settings.value("dark", true).toBool()) {
     setWindowTitle("Lenovo Legion Toolkit");
     setMinimumSize(650, 600);
-    resize(QSize(1250, 780).boundedTo(screen()->availableGeometry().size() - QSize(32, 64)));
+    resize(QSize(1480, 870).boundedTo(screen()->availableGeometry().size() - QSize(32, 64)));
     auto* root = new QHBoxLayout(this);
-    root->setContentsMargins(8, 10, 12, 12);
-    root->setSpacing(12);
+    root->setContentsMargins(14, 12, 14, 14);
+    root->setSpacing(14);
     auto* rail = column(nullptr, 4);
     root->addLayout(rail);
     auto* panel = new QFrame;
     panel->setObjectName("panel");
     root->addWidget(panel, 1);
     auto* body = column(panel, 8);
-    body->setContentsMargins(24, 16, 12, 8);
+    body->setContentsMargins(30, 20, 12, 8);
     auto* top = new QHBoxLayout;
     body->addLayout(top);
     top->addWidget(heading);
     top->addStretch();
-    top->addWidget(status);
-    auto* refresh = new QPushButton("刷新");
-    top->addWidget(refresh);
-    connect(refresh, &QPushButton::clicked, this, [this] { updateData(); });
+    heading->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
+    heading->setMinimumWidth(175);
+    new QShortcut(QKeySequence::Refresh, this, [this] { updateData(); });
+    menu->addAction("刷新", this, [this] { updateData(); });
+    heading->setToolTip("F5 刷新设备状态");
     body->addWidget(pages, 1);
     body->addWidget(feedback);
     feedback->setWordWrap(true);
@@ -1028,8 +1281,8 @@ class Window final : public QWidget {
              .arg(QGuiApplication::platformName()));
     llt_machine_info machine{};
     llt_read_machine(&machine);
-    Card(about, "设备型号", QString::fromUtf8(machine.model));
-    Card(about, "BIOS", QString::fromUtf8(machine.bios));
+    Card(about, "设备型号", machine.model[0] ? QString::fromUtf8(machine.model) : "未检测到");
+    Card(about, "BIOS", machine.bios[0] ? QString::fromUtf8(machine.bios) : "未检测到");
     Card(about, "内核", QString::fromUtf8(machine.kernel));
     Card(about, "许可证", "GNU GPL v3.0 or later");
     applyTheme();
