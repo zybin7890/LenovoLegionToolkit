@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 2.2.0 LANGUAGES C CXX)
+project(lenovo_legion_toolkit VERSION 2.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,6 +63,7 @@ target_link_libraries(legion-toolkit-cli PRIVATE
 if(LLT_BUILD_GUI)
   add_executable(legion-toolkit
     src/gui/main.cpp
+    src/gui/settings.cpp
     src/gui/lamp_editor.cpp
     src/gui/extras.hpp
     src/gui/machine.c

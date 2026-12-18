@@ -7,6 +7,9 @@
 #include "llt/controller.hpp"
 #include "widgets.hpp"
 #include "extras.hpp"
+#include "power_settings.hpp"
+#include "gpu_settings.hpp"
+#include "settings.hpp"
 #include "llt/machine.h"
 #include <QActionGroup>
 #include <QMouseEvent>
@@ -245,6 +248,8 @@ struct Update {
 
 class Window final : public QWidget {
   QSettings settings;
+  QVBoxLayout* homePower = nullptr;
+  std::function<void()> cycleRate;
   const bool test;
   bool dark;
   QStackedWidget* pages = new QStackedWidget;
@@ -622,6 +627,7 @@ class Window final : public QWidget {
     }
     layoutGroups();
     auto [power, gpu, display, other] = boxes;
+    homePower = power;
     Card mode(power, "性能模式");
     mode.icon(3);
     auto* custom = mode.add(new QPushButton);
@@ -724,6 +730,7 @@ class Window final : public QWidget {
       for (const auto& b : g.blockers) tasks << QString("%1   PID %2").arg(str(b.name)).arg(b.pid);
       blockers.hint(tasks.isEmpty() ? "未检测到占用" : tasks.join('\n'));
     });
+    render.emplace_back(addGpuSettings(gpu, settings, test));
     Card screen(display, "显示器");
     screen.icon(11);
     auto* kcm = screen.add(new QPushButton("显示设置"));
@@ -943,6 +950,16 @@ class Window final : public QWidget {
           });
         });
       }
+      void cycle() {
+        if (busy || rates->count()<2) return owner->showMessage("没有其他可用刷新率",true);
+        auto excluded=owner->settings.value("excludedHz").toStringList();
+        for (int i=1;i<rates->count();++i) {
+          int n=(rates->currentIndex()+i)%rates->count();
+          if (!excluded.contains(QString::number(qRound(rates->itemText(n).section(' ',0,0).toDouble()))))
+            return change(rates->itemData(n).toString());
+        }
+        owner->showMessage("其他刷新率已排除",true);
+      }
       void refresh() {
         auto* out=owner->screen();
         if (!out) return;
@@ -966,6 +983,7 @@ class Window final : public QWidget {
       }
     };
     auto* monitor=new DisplayControls(this,display,screen);
+    cycleRate = [monitor]{ monitor->cycle(); };
     render.emplace_back([monitor](const SystemSnapshot&){ monitor->refresh(); });
     hw(display, "屏幕响应时间加速", HardwareSwitch::Overdrive, &HardwareSwitchesState::overdrive);
     hw(other, "触摸板", HardwareSwitch::Touchpad, &HardwareSwitchesState::touchpad);
@@ -1057,7 +1075,7 @@ class Window final : public QWidget {
       }
       updateData([a, b](auto& c) { return c.set_charge_thresholds(a, b); });
     });
-    render.emplace_back([=, this, initialized = false, since = QElapsedTimer{},
+    render.emplace_back([=, this, initialized = false,
                          previous = std::string{}, low = 0., high = 0.](const SystemSnapshot& s) mutable {
       const auto& b = s.battery;
       icon->level = b.capacity_pct;
@@ -1086,14 +1104,7 @@ class Window final : public QWidget {
       show(cycles, b.cycle_count >= 0 ? QString::number(b.cycle_count) : QString{});
       show(voltage, b.voltage_volts > 0 ? QString::number(b.voltage_volts, 'f', 2) + " V" : QString{});
       show(charge, b.charge_type ? str(*b.charge_type) : QString{});
-      if (b.present && discharging) {
-        if (!since.isValid()) since.start();
-        auto seconds = since.elapsed() / 1000;
-        duration->setText(QString("%1 小时 %2 分钟").arg(seconds / 3600).arg(seconds / 60 % 60));
-      } else {
-        since.invalidate();
-        duration->setText("—");
-      }
+      duration->setText(b.present && discharging ? lltBatteryElapsed(settings) : "—");
       if (!b.present || b.status == "Unknown" || (b.power_watts == 0 && (discharging || b.status == "Charging"))) {
         for (auto* field : {rate, minimum, maximum}) field->setText("—");
         previous.clear();
@@ -1530,6 +1541,18 @@ class Window final : public QWidget {
     };
     auto* app = category("应用行为",0);
     auto* appearance = category("外观",11);
+    auto* powerPage = category("电源",3);
+    auto* displayPage = category("显示",11);
+    auto* keysPage = category("智能按键",2);
+    auto* softwarePage = category("软件控制",16);
+    auto* updatesPage = category("更新",6);
+    auto* integrationsPage = category("集成",4);
+    content->setObjectName("settingsPages");
+    render.insert(render.begin(),addPowerSettings(homePower,powerPage,settings,test));
+    auto* night = homePower->takeAt(homePower->count()-1);
+    homePower->insertItem(3,night);
+    render.emplace_back(addPlatformSettings(displayPage,keysPage,softwarePage,updatesPage,integrationsPage,
+      settings,test,cycleRate,[this]{ restore(); },[this]{ nav->button(0)->click(); }));
     tabs->addStretch();
     categories->button(0)->setChecked(true);
     v = appearance;
@@ -1693,6 +1716,7 @@ class Window final : public QWidget {
     setting("记住窗口位置和大小","Wayland 下窗口位置由桌面环境决定。","remember",11,[this](bool on) {
       if (!test && !on) settings.remove("windowGeometry");
     });
+    addBackupSettings(v,settings,test);
     auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
     rate->setSuffix(" s");
     poll.setInterval(rate->value() * 1000);
@@ -1722,6 +1746,8 @@ class Window final : public QWidget {
     ok &= autoEnabled->isChecked() != previous;
     autoEnabled->click();
     nav->button(7)->click();
+    auto* panels = pages->currentWidget()->findChild<QStackedWidget*>("settingsPages");
+    ok &= panels && panels->count()==8 && platformSettingsTest();
     for (auto* b : pages->currentWidget()->findChildren<QPushButton*>())
       if (b->text() == "外观") b->click();
     ok &= themeChoice->isVisible();

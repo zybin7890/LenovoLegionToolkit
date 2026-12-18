@@ -16,6 +16,184 @@
 #include <cmath>
 #include "lamp_device.hpp"
 
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingReply>
+#include <QDBusPendingCallWatcher>
+#include <QDBusUnixFileDescriptor>
+#include <QInputDialog>
+#include <QPointer>
+#include <QProcess>
+#include <QScreen>
+#include <QStandardPaths>
+#include <QUuid>
+#include <fcntl.h>
+
+// A capture exists only after an explicit user request. A saved scene cannot start it.
+class LampScreenSource final : public QObject {
+  Q_OBJECT
+  QDBusConnection bus = QDBusConnection::sessionBus();
+  const QString service = "org.freedesktop.portal.Desktop";
+  QString request, session;
+  QTimer timeout, grab;
+  QProcess gst;
+  QDBusUnixFileDescriptor remote;
+  QByteArray buffer;
+  enum Stage { Create, Select, Start, Running } stage = Create;
+  bool ended = false;
+
+  QVariant handle() const { return QVariant::fromValue(QDBusObjectPath(session)); }
+  QDBusPendingCall call(QString method, QVariantList args) {
+    auto msg = QDBusMessage::createMethodCall(service, "/org/freedesktop/portal/desktop",
+                                              "org.freedesktop.portal.ScreenCast", method);
+    msg.setArguments(args);
+    return bus.asyncCall(msg);
+  }
+  void ask(Stage next, QString method, QVariantList args, QVariantMap options = {}) {
+    stage = next;
+    auto token = "llt_" + QUuid::createUuid().toString(QUuid::Id128);
+    request =
+        "/org/freedesktop/portal/desktop/request/" + bus.baseService().mid(1).replace('.', '_') + "/" + token;
+    options["handle_token"] = token;
+    args << options;
+    if (!bus.connect(service, request, "org.freedesktop.portal.Request", "Response", this,
+                     SLOT(response(uint, QVariantMap))))
+      return stop("无法连接桌面门户");
+    timeout.start(120000);
+    auto* watcher = new QDBusPendingCallWatcher(call(method, args), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, next] {
+      QDBusPendingReply<QDBusObjectPath> reply = *watcher;
+      watcher->deleteLater();
+      if (!ended && stage == next && reply.isError()) stop(reply.error().message());
+    });
+  }
+  void closeSession() {
+    if (!request.isEmpty())
+      bus.send(QDBusMessage::createMethodCall(service, request, "org.freedesktop.portal.Request", "Close"));
+    if (!session.isEmpty())
+      bus.send(QDBusMessage::createMethodCall(service, session, "org.freedesktop.portal.Session", "Close"));
+    request.clear();
+    session.clear();
+    grab.stop();
+    timeout.stop();
+    if (gst.state() != QProcess::NotRunning) gst.kill();
+  }
+
+ private Q_SLOTS:
+  void closed() { stop("桌面已停止共享"); }
+  void response(uint rc, const QVariantMap& result) {
+    if (ended || stage == Running) return;
+    bus.disconnect(service, request, "org.freedesktop.portal.Request", "Response", this,
+                   SLOT(response(uint, QVariantMap)));
+    request.clear();
+    if (rc) return stop("未获屏幕共享授权");
+    if (stage == Create) {
+      session = result.value("session_handle").toString();
+      if (!session.startsWith("/org/freedesktop/portal/desktop/session/")) {
+        session.clear();
+        return stop("无效的屏幕共享会话");
+      }
+      bus.connect(service, session, "org.freedesktop.portal.Session", "Closed", this, SLOT(closed()));
+      ask(Select, "SelectSources", {handle()}, {{"types", 1u}, {"multiple", false}});
+    } else if (stage == Select)
+      ask(Start, "Start", {handle(), QString()});
+    else {
+      stage = Running;
+      const auto streams = result.value("streams").value<QDBusArgument>();
+      if (streams.currentSignature() != "a(ua{sv})") return stop("未获得屏幕数据流");
+      uint node = 0;
+      streams.beginArray();
+      while (!streams.atEnd()) {
+        QVariantMap props;
+        streams.beginStructure();
+        streams >> node >> props;
+        streams.endStructure();
+      }
+      streams.endArray();
+      if (!node) return stop("未选择屏幕");
+      auto* watcher = new QDBusPendingCallWatcher(call("OpenPipeWireRemote", {handle(), QVariantMap{}}), this);
+      connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, node] {
+        QDBusPendingReply<QDBusUnixFileDescriptor> reply = *watcher;
+        watcher->deleteLater();
+        if (ended) return;
+        if (reply.isError()) return stop(reply.error().message());
+        remote = reply.value();
+        int fd = remote.fileDescriptor();
+        if (fd < 0) return stop("无法读取 PipeWire 会话");
+        gst.setChildProcessModifier([fd] { ::fcntl(fd, F_SETFD, 0); });
+        gst.start("gst-launch-1.0",
+                  {"-q", "pipewiresrc", "fd=" + QString::number(fd), "path=" + QString::number(node), "!",
+                   "videoconvert", "!", "videoscale", "add-borders=false", "!",
+                   "video/x-raw,format=RGB,width=32,height=18", "!", "fdsink", "fd=1", "sync=false"});
+        timeout.start(10000);
+      });
+    }
+  }
+
+ public:
+  std::function<void(QImage)> frame;
+  std::function<void(QString)> finished;
+  explicit LampScreenSource(QWidget* owner) : QObject(owner) {
+    timeout.setSingleShot(true);
+    connect(&timeout, &QTimer::timeout, this, [this] { stop("屏幕共享超时"); });
+    connect(&gst, &QProcess::errorOccurred, this, [this] { stop("无法启动屏幕取色"); });
+    connect(&gst, &QProcess::finished, this, [this] { stop("取色已结束，请检查 GStreamer 和 PipeWire 插件"); });
+    gst.setStandardErrorFile(QProcess::nullDevice());
+    connect(&gst, &QProcess::readyReadStandardOutput, this, [this] {
+      if (ended) return;
+      buffer += gst.readAllStandardOutput();
+      constexpr int size = 32 * 18 * 3;
+      int complete = int(buffer.size() / size) * size;
+      if (complete) {
+        timeout.stop();
+        frame(QImage(reinterpret_cast<const uchar*>(buffer.constData() + complete - size), 32, 18, 96,
+                     QImage::Format_RGB888)
+                  .copy());
+        buffer.remove(0, complete);
+      }
+    });
+  }
+  ~LampScreenSource() override {
+    ended = true;
+    closeSession();
+    if (gst.state() != QProcess::NotRunning) gst.waitForFinished(1000);
+  }
+  void stop(QString text) {
+    if (ended) return;
+    ended = true;
+    closeSession();
+    deleteLater();
+    finished(text);
+  }
+  void start(QWidget* owner) {
+    if (QGuiApplication::platformName().startsWith("wayland")) {
+      if (QStandardPaths::findExecutable("gst-launch-1.0").isEmpty())
+        return stop("请安装 gstreamer1.0-tools 和 PipeWire 插件");
+      return ask(Create, "CreateSession", {},
+                 {{"session_handle_token", "llt_" + QUuid::createUuid().toString(QUuid::Id128)}});
+    }
+    if (QGuiApplication::platformName() != "xcb") return stop("当前桌面不支持屏幕共享");
+    QStringList names;
+    QList<QPointer<QScreen>> displays;
+    for (auto* screen : QGuiApplication::screens()) {
+      displays.append(QPointer<QScreen>(screen));
+      names << QString("%1 · %2").arg(names.size() + 1).arg(screen->name());
+    }
+    bool ok = false;
+    QString name = QInputDialog::getItem(owner, "屏幕取色", "允许持续读取此屏幕用于灯效？", names, 0, false, &ok);
+    auto screen = displays.value(names.indexOf(name));
+    if (!ok || !screen) return stop("未选择屏幕");
+    connect(&grab, &QTimer::timeout, this, [this, screen] {
+      if (!screen) return stop("屏幕已断开");
+      auto image = screen->grabWindow(0);
+      if (image.isNull()) return stop("无法读取屏幕");
+      frame(image.scaled(32, 18, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).toImage());
+    });
+    grab.start(100);
+  }
+};
+
 namespace {
 struct Key {
   int id, x, y, w, h;
@@ -83,7 +261,7 @@ bool decode(QByteArray bytes, Scene& result) {
     if (a.size() != 7 || !a[6].isBool()) return false;
     Style s{QColor(a[0].toString()), QColor(a[1].toString()), a[2].toInt(-1), a[3].toInt(-1),
             a[4].toInt(-1),          a[5].toInt(-1),          a[6].toBool()};
-    if (!s.a.isValid() || !s.b.isValid() || s.effect < 0 || s.effect > 9 || s.speed < 1 || s.speed > 10 ||
+    if (!s.a.isValid() || !s.b.isValid() || s.effect < 0 || s.effect > 11 || s.speed < 1 || s.speed > 10 ||
         s.direction < 0 || s.direction > 3 || s.brightness < 0 || s.brightness > 100)
       return false;
     parsed[index++] = s;
@@ -92,7 +270,7 @@ bool decode(QByteArray bytes, Scene& result) {
   return true;
 }
 
-QColor sample(const Style& s, int id, QPointF pos, double seconds) {
+QColor sample(const Style& s, int id, QPointF pos, double seconds, const QImage& screen = {}) {
   constexpr double tau = 6.283185307179586;
   double t = seconds * s.speed / 12;
   if (!s.smooth) t = std::floor(t * 12) / 12;
@@ -131,6 +309,11 @@ QColor sample(const Style& s, int id, QPointF pos, double seconds) {
     case 8:
       c = rainbow(u - t);
       break;
+    case 11:
+      c = screen.isNull() ? QColor(Qt::black)
+                          : screen.pixelColor(int(std::clamp(x, 0., .999) * screen.width()),
+                                              int(std::clamp(y, 0., .999) * screen.height()));
+      break;
     case 9:
       c = rainbow(radius + std::atan2(y - .5, x - .5) / tau - t);
       break;
@@ -142,6 +325,7 @@ QColor sample(const Style& s, int id, QPointF pos, double seconds) {
 class Board : public QWidget {
  public:
   Scene scene;
+  QImage screenFrame;
   int group = 0;
   Selection selected;
   std::array<QPointF, 311> positions;
@@ -184,7 +368,7 @@ class Board : public QWidget {
     p.setRenderHint(QPainter::Antialiasing);
     double t = clock.elapsed() / 1000.;
     boxes([&](int i, QRectF r, QString name) {
-      auto color = sample(scene[i], i, positions[i], t);
+      auto color = sample(scene[i], i, positions[i], t, screenFrame);
       p.setPen(QPen(selected[i] ? palette().color(QPalette::Text) : color, selected[i] ? 2 : 1));
       p.setBrush(color);
       p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 4, 4);
@@ -244,6 +428,10 @@ class Editor : public QWidget {
   QFutureWatcher<QString> worker;
   std::shared_ptr<lighting::Device> device = std::make_shared<lighting::Device>();
   Scene applied;
+  LampScreenSource* capture = nullptr;
+  static bool usesScreen(const Scene& scene) {
+    return std::any_of(scene.begin(), scene.end(), [](const Style& s) { return s.effect == 11; });
+  }
   bool active = false, busy = false, stopping = false, animated = false, pending = false;
   QLabel* status = ui::label("仅预览", "sub");
   QPushButton* apply = new QPushButton("应用");
@@ -260,7 +448,7 @@ class Editor : public QWidget {
     std::vector<lighting::Color> frame;
     double t = board->clock.elapsed() / 1000.;
     for (int i = 0; i < 311; ++i) {
-      auto c = sample(applied[i], i, board->positions[i], t);
+      auto c = sample(applied[i], i, board->positions[i], t, board->screenFrame);
       frame.push_back({uint8_t(c.red()), uint8_t(c.green()), uint8_t(c.blue())});
     }
     worker.setFuture(QtConcurrent::run([d, frame = std::move(frame)] {
@@ -331,11 +519,36 @@ class Editor : public QWidget {
     side->addStretch();
     Card style(layout, "灯光效果");
     auto* effect = style.add(new QComboBox);
-    effect->addItems({"静态", "呼吸", "波浪", "彩虹", "流星", "涟漪", "闪烁", "渐变", "彩虹波浪", "螺旋彩虹"});
+    effect->addItems({"静态", "呼吸", "波浪", "彩虹", "流星", "涟漪", "闪烁", "渐变", "彩虹波浪", "螺旋彩虹",
+                      "自定义图案", "屏幕取色"});
     auto* direction = style.add(new QComboBox);
     direction->addItems({"向右", "向左", "向下", "向上"});
     auto* a = style.add(new QPushButton);
     auto* b = style.add(new QPushButton);
+    auto* clear = style.add(new QPushButton("清空所选颜色"));
+    auto* share = new QPushButton("选择屏幕");
+    share->hide();
+    share->setEnabled(!test);
+    connect(share, &QPushButton::clicked, this, [this, share] {
+      if (capture) return capture->stop("已停止取色");
+      capture = new LampScreenSource(this);
+      share->setText("停止取色");
+      status->setText("等待屏幕授权");
+      capture->frame = [this](QImage image) {
+        if (board->screenFrame.isNull()) status->setText("正在取色");
+        board->screenFrame = std::move(image);
+        board->update();
+      };
+      capture->finished = [this, share](QString text) {
+        capture = nullptr;
+        share->setText("选择屏幕");
+        board->screenFrame = {};
+        board->update();
+        if (active && usesScreen(applied)) releaseDevice();
+        status->setText(text);
+      };
+      capture->start(this);
+    });
     auto* actions = new QHBoxLayout;
     layout->addLayout(actions);
     actions->addWidget(status, 1);
@@ -343,10 +556,12 @@ class Editor : public QWidget {
     auto* save = new QPushButton("保存");
     auto* load = new QPushButton("导入");
     auto* exportFile = new QPushButton("导出");
-    for (auto button : {save, load, exportFile, apply, stop}) actions->addWidget(button);
+    for (auto button : {share, save, load, exportFile, apply, stop}) actions->addWidget(button);
     decode(QSettings().value("lighting/lampArray").toByteArray(), board->scene);
     board->changed = [=, this] {
       board->update();
+      if (capture && !usesScreen(board->scene) && !(active && usesScreen(applied))) capture->stop("已停止取色");
+      share->setVisible(capture || usesScreen(board->scene));
       auto count = board->selected.count();
       style.box->setEnabled(count);
       params.box->setEnabled(count);
@@ -371,9 +586,10 @@ class Editor : public QWidget {
       swatch(a, s.a);
       swatch(b, s.b);
       b->setVisible(s.effect == 2 || s.effect == 5 || s.effect == 7);
-      a->setVisible(s.effect != 3 && s.effect < 8);
+      a->setVisible((s.effect != 3 && s.effect < 8) || s.effect == 10);
+      clear->setVisible(s.effect == 10);
       direction->setVisible(s.effect == 2 || s.effect == 4 || s.effect == 7 || s.effect == 8);
-      speed->setEnabled(s.effect != 0 && s.effect != 7);
+      speed->setEnabled(s.effect != 0 && s.effect != 7 && s.effect < 10);
     };
     board->select(true);
     connect(group, &QComboBox::currentIndexChanged, this, [this](int i) {
@@ -388,6 +604,10 @@ class Editor : public QWidget {
       board->changed();
       status->setText(active ? "预览已修改，设备仍使用上次应用的配置" : "仅预览");
     };
+    connect(clear, &QPushButton::clicked, this, [edit] {
+      edit(&Style::effect, 10);
+      edit(&Style::a, QColor(Qt::black));
+    });
     connect(effect, &QComboBox::currentIndexChanged, this, [edit](int i) { edit(&Style::effect, i); });
     connect(direction, &QComboBox::currentIndexChanged, this, [edit](int i) { edit(&Style::direction, i); });
     connect(smooth, &QCheckBox::toggled, this, [edit](bool on) { edit(&Style::smooth, on); });
@@ -423,16 +643,24 @@ class Editor : public QWidget {
     stop->setEnabled(false);
     apply->setEnabled(!test && !qEnvironmentVariableIsSet("LLT_SYSFS_ROOT"));
     connect(apply, &QPushButton::clicked, this, [this] {
+      if (usesScreen(board->scene) && board->screenFrame.isNull()) {
+        status->setText("请先选择屏幕并等待取色");
+        return;
+      }
       applied = board->scene;
-      animated =
-          std::any_of(applied.begin(), applied.end(), [](const Style& s) { return s.effect && s.effect != 7; });
+      if (capture && !usesScreen(applied)) capture->stop("已停止取色");
+      animated = std::any_of(applied.begin(), applied.end(),
+                             [](const Style& s) { return s.effect && s.effect != 7 && s.effect != 10; });
       active = true;
       apply->setEnabled(false);
       stop->setEnabled(true);
       status->setText("正在应用…");
       send();
     });
-    connect(stop, &QPushButton::clicked, this, [this] { releaseDevice(); });
+    connect(stop, &QPushButton::clicked, this, [this] {
+      if (capture) capture->stop("已停止取色");
+      if (active) releaseDevice();
+    });
     connect(&worker, &QFutureWatcher<QString>::finished, this, [this] {
       busy = false;
       QString error = worker.result();
@@ -453,8 +681,9 @@ class Editor : public QWidget {
       }
     });
     connect(&timer, &QTimer::timeout, this, [this] {
-      if (board->isVisible() && std::any_of(board->scene.begin(), board->scene.end(),
-                                            [](const Style& s) { return s.effect && s.effect != 7; }))
+      if (board->isVisible() && std::any_of(board->scene.begin(), board->scene.end(), [](const Style& s) {
+            return s.effect && s.effect != 7 && s.effect != 10;
+          }))
         board->update();
       if (active && animated && !busy) send();
     });
@@ -487,9 +716,20 @@ bool lampEditorSelfTest() {
   }
   Scene a, b;
   a[310].effect = 9;
+  a[0].effect = 10;
+  a[0].a = Qt::red;
+  a[1].effect = 11;
+  QImage frame(32, 18, QImage::Format_RGB888);
+  frame.fill(Qt::black);
+  frame.setPixelColor(31, 17, Qt::green);
+  if (sample(a[1], 1, {1, 1}, 0, frame) != Qt::green || sample(a[1], 1, {}, 0) != Qt::black ||
+      sample(a[0], 0, {}, 1) != Qt::red)
+    return false;
   a[255].brightness = 0;
   if (seen.count() != 101 || !decode(encode(a), b) || encode(a) != encode(b) || decode("[]", b) ||
       sample(b[255], 255, {}, 1) != Qt::black)
     return false;
   return sample(b[310], 310, {}, 0) != sample(b[310], 310, {}, 1);
 }
+
+#include "lamp_editor.moc"
