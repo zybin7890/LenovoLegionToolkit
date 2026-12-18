@@ -21,6 +21,9 @@
 #include <QElapsedTimer>
 #include <QHeaderView>
 #include <QKeyEvent>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <functional>
 #include <QLineEdit>
 #include <QSet>
 #include <QSettings>
@@ -30,10 +33,14 @@
 #include <QUuid>
 
 namespace macro_ui {
+enum Kind { Keyboard, Button, Wheel, Motion };
+inline const QStringList sources{"仅键盘", "键盘和鼠标", "键盘、鼠标及移动"};
 struct Step {
   int code, delay;
   bool down;
   QString name;
+  int kind = Keyboard, x = 0, y = 0;
+  int token() const { return kind == Button ? -code : code; }
 };
 
 inline QList<Step> parse(const QVariantList& rows) {
@@ -41,11 +48,16 @@ inline QList<Step> parse(const QVariantList& rows) {
   QSet<int> held;
   for (const auto& row : rows) {
     const auto m = row.toMap();
-    Step s{m["key"].toInt(), m["delay"].toInt(), m["down"].toBool(), m["name"].toString()};
-    if (s.code <= 0 || s.code > 767 || s.delay < 0 || s.delay > 60000 ||
-        held.contains(s.code) == s.down) return {};
-    if (s.down) held.insert(s.code);
-    else held.remove(s.code);
+    Step s{m["key"].toInt(), m["delay"].toInt(), m["down"].toBool(), m["name"].toString(),
+           m["kind"].toInt(), m["x"].toInt(), m["y"].toInt()};
+    if (s.delay < 0 || s.delay > 60000 || s.kind < Keyboard || s.kind > Motion) return {};
+    if (s.kind == Keyboard || s.kind == Button) {
+      if (s.code <= 0 || s.code > 767 || (s.kind == Button && (s.code < 272 || s.code > 276)) ||
+          held.contains(s.token()) == s.down) return {};
+      if (s.down) held.insert(s.token());
+      else held.remove(s.token());
+    } else if ((!s.x && !s.y) || s.x < -65535 || s.x > 65535 || s.y < -65535 || s.y > 65535)
+      return {};
     steps.append(s);
   }
   return held.isEmpty() ? steps : QList<Step>{};
@@ -57,12 +69,53 @@ class Editor final : public QDialog {
   QElapsedTimer clock;
   QLabel *info = ui::label("仅在此窗口录制按键，按 Esc 停止。双击延迟可修改。请勿录入密码。", "sub");
 
+  QLabel *surface = ui::label("在此区域点击、滚动或移动鼠标，按 Esc 停止录制");
+  QPoint last, scroll;
+  bool tracking = false;
+  int delay() {
+    const int elapsed = clock.isValid() ? int(qMin<qint64>(clock.elapsed(), 60000)) : 0;
+    clock.start();
+    return elapsed;
+  }
+  bool pointer(QEvent *event) {
+    if (event->type() == QEvent::Leave) tracking = false;
+    if (event->type() == QEvent::Wheel) {
+      scroll += static_cast<QWheelEvent*>(event)->angleDelta();
+      const int dx = scroll.x()/120, dy = scroll.y()/120;
+      scroll -= QPoint(dx*120,dy*120);
+      if (dx) append({{"kind", int(Wheel)}, {"name", QString("水平滚轮 %1").arg(dx)},
+                      {"x", dx}, {"delay", delay()}});
+      if (dy) append({{"kind", int(Wheel)}, {"name", QString("垂直滚轮 %1").arg(dy)},
+                      {"y", -dy}, {"delay", delay()}});
+      return true;
+    }
+    if (event->type() == QEvent::MouseMove && source->currentIndex() == 2) {
+      const auto pos = static_cast<QMouseEvent*>(event)->position().toPoint();
+      const QPoint d = pos - last;
+      last = pos;
+      if (tracking && !d.isNull())
+        append({{"kind", int(Motion)}, {"name", QString("Δ %1, %2").arg(d.x()).arg(d.y())},
+                {"x", d.x()}, {"y", d.y()}, {"delay", delay()}});
+      tracking = true;
+      return true;
+    }
+    if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonRelease &&
+        event->type() != QEvent::MouseButtonDblClick) return false;
+    const auto button = static_cast<QMouseEvent*>(event)->button();
+    const QList<Qt::MouseButton> keys{Qt::LeftButton, Qt::RightButton, Qt::MiddleButton,
+                                       Qt::BackButton, Qt::ForwardButton};
+    const QStringList labels{"鼠标左键","鼠标右键","鼠标中键","后退键","前进键"};
+    int i = keys.indexOf(button);
+    if (i >= 0) append({{"kind", int(Button)}, {"key", 272+i}, {"name", labels.at(i)},
+                        {"down", event->type()!=QEvent::MouseButtonRelease}, {"delay", delay()}});
+    return true;
+  }
   void append(QVariantMap entry) {
     int i = table->rowCount();
     table->insertRow(i);
     auto *key = new QTableWidgetItem(entry["name"].toString());
     key->setData(Qt::UserRole, entry);
-    auto *direction = new QTableWidgetItem(entry["down"].toBool() ? "按下" : "释放");
+    auto *direction = new QTableWidgetItem(entry["kind"].toInt()==Wheel ? "滚动" : entry["kind"].toInt()==Motion ? "移动" : entry["down"].toBool() ? "按下" : "释放");
     for (auto *cell : {key, direction}) cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
     table->setItem(i, 0, key);
     table->setItem(i, 1, direction);
@@ -72,6 +125,7 @@ class Editor final : public QDialog {
 
   bool eventFilter(QObject *obj, QEvent *event) override {
     if (!record->isChecked()) return QDialog::eventFilter(obj, event);
+    if (obj == surface) return source->currentIndex() > 0 && pointer(event);
     if (event->type() == QEvent::FocusOut) record->setChecked(false);
     if (event->type() == QEvent::ShortcutOverride) {
       event->accept();
@@ -95,6 +149,7 @@ class Editor final : public QDialog {
   }
 
  public:
+  QComboBox *source = new QComboBox;
   QLineEdit *name = new QLineEdit;
   QSpinBox *repeat = new QSpinBox;
   QCheckBox *ignore = new QCheckBox("忽略延迟");
@@ -110,6 +165,17 @@ class Editor final : public QDialog {
     name->setText(settings.value("title", "自定义宏").toString());
     layout->addWidget(name);
     layout->addWidget(info);
+    source->addItems(sources);
+    source->setCurrentIndex(settings.value("source",0).toInt());
+    layout->addWidget(source);
+    surface->setObjectName("macroSurface");
+    surface->installEventFilter(this);
+    surface->setAlignment(Qt::AlignCenter);
+    surface->setFrameShape(QFrame::Box);
+    surface->setMinimumHeight(126);
+    surface->setMouseTracking(true);
+    surface->hide();
+    layout->addWidget(surface);
     table->setHorizontalHeaderLabels({"按键", "动作", "延迟 (ms)"});
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -124,6 +190,10 @@ class Editor final : public QDialog {
     tools->addWidget(record);
     connect(record, &QPushButton::toggled, this, [this](bool on) {
       record->setText(on ? "停止录制" : "开始录制");
+      tracking = false;
+      scroll = {};
+      source->setEnabled(!on);
+      surface->setVisible(on && source->currentIndex()>0);
       clock.invalidate();
       if (on) record->setFocus();
     });
@@ -133,7 +203,7 @@ class Editor final : public QDialog {
     tools->addWidget(clear);
     connect(remove, &QPushButton::clicked, this, [this] { table->removeRow(table->currentRow()); });
     connect(clear, &QPushButton::clicked, this, [this] { table->setRowCount(0); });
-    repeat->setRange(1, 100);
+    repeat->setRange(1, qBound(10, settings.value("repeat").toInt(), 100));
     repeat->setPrefix("重复 ");
     repeat->setSuffix(" 次");
     repeat->setValue(settings.value("repeat", 1).toInt());
@@ -170,6 +240,7 @@ class Player final : public QObject {
   QList<Step> steps;
   QSet<int> held;
   int repeat, position = 0;
+  uint devices = 0;
   ui::Card card;
   QTimer timer;
   enum Stage { Create, Select, Start, Playing } stage = Create;
@@ -201,19 +272,24 @@ class Player final : public QObject {
       if (!ended && stage == next && reply.isError()) finish(reply.error().message());
     });
   }
-  QDBusMessage eventMessage(int key, bool down) {
-    return call("NotifyKeyboardKeycode", {handle(), QVariantMap{}, key, uint(down)});
+  QDBusMessage eventMessage(const Step& s) {
+    if (s.kind == Motion)
+      return call("NotifyPointerMotion", {handle(), QVariantMap{}, double(s.x), double(s.y)});
+    if (s.kind == Wheel)
+      return call("NotifyPointerAxisDiscrete", {handle(), QVariantMap{}, uint(s.x != 0), s.x ? s.x : s.y});
+    return call(s.kind == Button ? "NotifyPointerButton" : "NotifyKeyboardKeycode",
+                {handle(), QVariantMap{}, s.code, uint(s.down)});
   }
   void play() {
     const auto s = steps.at(position);
-    if (s.down) held.insert(s.code);
-    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(eventMessage(s.code, s.down)), this);
+    if (s.down && s.kind<=Button) held.insert(s.token());
+    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(eventMessage(s)), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, s] {
       QDBusPendingReply<> reply = *watcher;
       watcher->deleteLater();
       if (ended) return;
       if (reply.isError()) return finish(reply.error().message());
-      if (!s.down) held.remove(s.code);
+      if (!s.down && s.kind<=Button) held.remove(s.token());
       if (++position == steps.size()) {
         position = 0;
         if (!--repeat) return finish("播放完成");
@@ -228,27 +304,28 @@ class Player final : public QObject {
     bus.disconnect(service, request, "org.freedesktop.portal.Request", "Response", this,
                    SLOT(response(uint,QVariantMap)));
     request.clear();
-    if (rc) return finish("未获得键盘控制授权");
+    if (rc) return finish("未获得所需的输入控制授权");
     if (stage == Create) {
       session = result.value("session_handle").toString();
       if (!session.startsWith("/org/freedesktop/portal/desktop/session/")) {
         session.clear();
         return finish("无效的桌面会话");
       }
-      ask(Select, "SelectDevices", {handle()}, {{"types", 1u}});
+      ask(Select, "SelectDevices", {handle()}, {{"types", devices}});
     } else if (stage == Select) {
       ask(Start, "Start", {handle(), QString()});
-    } else if (result.value("devices").toUInt() & 1u) {
+    } else if ((result.value("devices").toUInt() & devices) == devices) {
       stage = Playing;
       card.hint("2 秒后向当前焦点窗口回放，请切换到目标窗口");
       timer.start(2000 + steps.first().delay);
-    } else finish("桌面未授权键盘控制");
+    } else finish("桌面未授权所需的输入控制");
   }
  public:
   Player(ui::Card c, const QString& path) : QObject(c.box), card(c) {
     QSettings settings;
     settings.beginGroup(path);
     steps = parse(settings.value("steps").toList());
+    for (const auto& s : std::as_const(steps)) devices |= s.kind == Keyboard ? 1u : 2u;
     repeat = qBound(1, settings.value("repeat").toInt(), 100);
     if (settings.value("ignore").toBool()) for (auto& s : steps) s.delay = 0;
     timer.setSingleShot(true);
@@ -260,7 +337,7 @@ class Player final : public QObject {
   }
   void begin() {
     if (steps.isEmpty()) return finish("宏数据无效");
-    card.hint("请在桌面授权窗口中确认键盘控制");
+    card.hint("请在桌面授权窗口中确认所需的输入控制");
     ask(Create, "CreateSession", {}, {{"session_handle_token", "llt_" + QUuid::createUuid().toString(QUuid::Id128)}});
   }
   void finish(QString text) {
@@ -270,7 +347,8 @@ class Player final : public QObject {
     if (!request.isEmpty())
       bus.send(QDBusMessage::createMethodCall(service, request, "org.freedesktop.portal.Request", "Close"));
     if (!session.isEmpty()) {
-      for (int key : std::as_const(held)) bus.send(eventMessage(key, false));
+      for (int key : std::as_const(held))
+        bus.send(eventMessage(Step{qAbs(key),0,false,{},key<0 ? Button : Keyboard}));
       bus.send(QDBusMessage::createMethodCall(service, session, "org.freedesktop.portal.Session", "Close"));
     }
     card.hint(text);
@@ -289,15 +367,17 @@ inline bool edit(QWidget *parent, const QString& path) {
   settings.beginGroup(path);
   settings.setValue("title", dialog.name->text().trimmed());
   settings.setValue("steps", dialog.rows);
+  settings.setValue("source", dialog.source->currentIndex());
   settings.setValue("repeat", dialog.repeat->value());
   settings.setValue("ignore", dialog.ignore->isChecked());
   return true;
 }
 
-inline void addRow(QVBoxLayout *v, QString id, bool live) {
+inline void addRow(QVBoxLayout *v, QString id, bool live, std::function<void()> refresh = {}) {
   const QString path = "macros/" + id;
   ui::Card card(v, QSettings().value(path + "/title").toString());
   auto *key = card.add(new QKeySequenceEdit);
+  card.title->setObjectName("macro-title-" + id);
   key->setMaximumSequenceLength(1);
   key->setClearButtonEnabled(true);
   key->setEnabled(live);
@@ -310,25 +390,36 @@ inline void addRow(QVBoxLayout *v, QString id, bool live) {
     auto *accel = KGlobalAccel::self();
     accel->setShortcut(action, {});
     key->setKeySequence(accel->shortcut(action).value(0));
-    QObject::connect(key, &QKeySequenceEdit::editingFinished, card.box, [=] {
+    auto bind = [=] {
       auto seq = key->keySequence();
       if (seq.isEmpty() || accel->shortcut(action).contains(seq) || KGlobalAccel::isGlobalShortcutAvailable(seq))
         accel->setShortcut(action, seq.isEmpty() ? QList<QKeySequence>{} : QList<QKeySequence>{seq},
                            KGlobalAccel::NoAutoloading);
       key->setKeySequence(accel->shortcut(action).value(0));
       card.hint(key->keySequence() != seq ? "快捷键不可用" : (seq.isEmpty() ? "已解绑" : "已绑定"));
-    });
+    };
+    QObject::connect(key,&QKeySequenceEdit::editingFinished,card.box,bind);
+    if (id.startsWith("pad") && id.size()==4 && id.back().isDigit()) {
+      auto *bindPad = card.add(new QPushButton("绑定小键盘 " + id.right(1)));
+      QObject::connect(bindPad,&QPushButton::clicked,card.box,[=] {
+        key->setKeySequence(QKeySequence(QKeyCombination(Qt::KeypadModifier,
+                            Qt::Key(int(Qt::Key_0)+id.back().digitValue()))));
+        bind();
+      });
+    }
   }
   QObject::connect(modify, &QPushButton::clicked, card.box, [=] {
     if (edit(card.box, path)) {
       card.title->setText(QSettings().value(path + "/title").toString());
       action->setText(card.title->text());
+      if (refresh) refresh();
     }
   });
   QObject::connect(remove, &QPushButton::clicked, card.box, [=] {
     if (QMessageBox::question(card.box, "删除宏", "确定删除这个宏和快捷键？") != QMessageBox::Yes) return;
     if (live) KGlobalAccel::self()->removeAllShortcuts(action);
     QSettings().remove(path);
+    if (refresh) refresh();
     card.box->deleteLater();
   });
   QObject::connect(action, &QAction::triggered, play, &QPushButton::click);
@@ -379,7 +470,7 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   body->addLayout(options,1);
   auto *repeat = ui::Card(options,"↻    重复").add(new QComboBox);
   repeat->addItem("不重复");
-  for (int i=2;i<=100;++i) repeat->addItem(QString("重复 %1 次").arg(i));
+  for (int i=2;i<=10;++i) repeat->addItem(QString("重复 %1 次").arg(i));
   repeat->setMinimumWidth(166);
   auto *ignore = ui::Card(options,"◷    忽略延迟").add(new ui::Toggle("忽略延迟"));
   auto interrupt = ui::Card(options,"⇥    按下其他键时中断");
@@ -388,7 +479,7 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   interrupt.box->setToolTip("Wayland 下请再次按下绑定快捷键来停止播放");
   options->addSpacing(8);
   auto *source = ui::Card(options,"⚙    录制选项").add(new QComboBox);
-  source->addItem("仅键盘");
+  source->addItems(sources);
   source->setMinimumWidth(166);
   auto *record = new QPushButton("录制");
   record->setObjectName("primary");
@@ -399,13 +490,25 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   auto load = [=] {
     QSettings s;
     QSignalBlocker blocker(ignore);
-    repeat->setCurrentIndex(s.value(path()+"/repeat",1).toInt()-1);
+    while (repeat->count()>10) repeat->removeItem(10);
+    int times=qBound(1,s.value(path()+"/repeat",1).toInt(),100);
+    if (times>10) repeat->addItem(QString("重复 %1 次").arg(times),times);
+    repeat->setCurrentIndex(qMin(times-1,10));
+    source->setCurrentIndex(s.value(path()+"/source",0).toInt());
+    for (auto *b : group->buttons()) {
+      QString slotPath = "macros/pad" + QString::number(group->id(b));
+      b->setText(QString::number(group->id(b)) + (s.contains(slotPath+"/steps") ? " •" : ""));
+      b->setToolTip(s.value(slotPath+"/title").toString());
+    }
     ignore->setChecked(s.value(path()+"/ignore",false).toBool());
     record->setText(s.contains(path()+"/steps") ? "编辑录制" : "录制");
   };
   QObject::connect(group,&QButtonGroup::idClicked,area,load);
   group->button(0)->click();
-  QObject::connect(repeat,&QComboBox::activated,area,[=](int i){QSettings().setValue(path()+"/repeat",i+1);});
+  QObject::connect(source,&QComboBox::activated,area,[=](int i){QSettings().setValue(path()+"/source",i);});
+  QObject::connect(repeat,&QComboBox::activated,area,[=](int i){
+    QSettings().setValue(path()+"/repeat", i<10 ? i+1 : repeat->itemData(i).toInt());
+  });
   QObject::connect(ignore,&QCheckBox::toggled,area,[=](bool on){QSettings().setValue(path()+"/ignore",on);});
   area->setEnabled(enabled->isChecked());
   QObject::connect(enabled,&QCheckBox::toggled,area,[=](bool on){
@@ -421,11 +524,18 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   QSettings settings;
   settings.beginGroup("macros");
   for (const auto& id : settings.childGroups())
-    if (settings.contains(id+"/steps")) addRow(list, id, live);
+    if (settings.contains(id+"/steps")) addRow(list, id, live, load);
   QObject::connect(record,&QPushButton::clicked,area,[=] {
     auto id = path().section('/',1);
     bool exists = QSettings().contains(path()+"/steps");
-    if (edit(area,path()) && !exists) addRow(list,id,live);
+    if (edit(area,path())) {
+      if (!exists) addRow(list,id,live,load);
+      else if (auto *title=area->window()->findChild<QLabel*>("macro-title-"+id)) {
+        auto name=QSettings().value(path()+"/title").toString();
+        title->setText(name);
+        if (auto *action=area->window()->findChild<QAction*>("llt-macro-"+id)) action->setText(name);
+      }
+    }
     load();
   });
   QObject::connect(create, &QPushButton::clicked, header.box, [=] {
@@ -441,15 +551,31 @@ inline bool macroSelfTest() {
   auto *record = editor.findChild<QPushButton*>("recordMacro");
   auto *buttons = editor.findChild<QDialogButtonBox*>();
   if (!record || !buttons) return false;
+  editor.source->setCurrentIndex(2);
+  auto *surface=editor.findChild<QLabel*>("macroSurface");
+  if (!surface) return false;
   record->click();
   for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
     QKeyEvent event(type, Qt::Key_A, Qt::NoModifier, 38, 'a', 0, "a");
     QApplication::sendEvent(record, &event);
   }
+  for (auto type : {QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+    QMouseEvent event(type,QPointF(5,5),QPointF(5,5),Qt::LeftButton,
+                      type==QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(surface,&event);
+  }
+  QWheelEvent wheel(QPointF(5,5),QPointF(5,5),QPoint(),QPoint(120,-120),Qt::NoButton,
+                    Qt::NoModifier,Qt::NoScrollPhase,false);
+  QApplication::sendEvent(surface,&wheel);
+  for (int px : {5,12}) {
+    QMouseEvent move(QEvent::MouseMove,QPointF(px,5),QPointF(px,5),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(surface,&move);
+  }
   record->click();
   buttons->button(QDialogButtonBox::Save)->click();
   auto recorded = parse(editor.rows);
-  if (editor.result() != QDialog::Accepted || recorded.size() != 2 || recorded.first().code != 30)
+  if (editor.result() != QDialog::Accepted || recorded.size() != 7 || recorded.first().code != 30 ||
+      recorded.at(2).token()!=-272 || recorded.at(4).x!=1 || recorded.at(5).y!=1 || recorded.last().x!=7)
     return false;
   QVariantMap down{{"key", 30}, {"down", true}, {"delay", 0}};
   QVariantMap up{{"key", 30}, {"down", false}, {"delay", 55}};
@@ -565,10 +691,21 @@ inline void addUpdates(QVBoxLayout *v) {
 #include <QTimeEdit>
 #include <QTimer>
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QMenu>
+#include <QInputDialog>
+
 namespace automation {
-enum Trigger { Manual, Startup, Plugged, Unplugged, Below, Above, Clock, MoreScreens, FewerScreens };
+enum Trigger { Manual, Startup, Plugged, Unplugged, Below, Above, Clock, MoreScreens, FewerScreens,
+               Periodic, TimeRange, ProcessStart, ProcessExit, ModeChanged, HybridOn, HybridOff,
+               Locked, Unlocked, Resume };
 inline const QStringList triggers{"手动运行", "工具箱启动", "接通电源", "断开电源", "电量降至",
-                                  "电量升至", "每天定时", "显示器数量增加", "显示器数量减少"};
+                                  "电量升至", "每天定时", "显示器数量增加", "显示器数量减少",
+                                  "周期执行", "进入时间段", "进程启动", "进程退出", "切换到性能模式",
+                                  "进入混合模式", "进入独显直连", "锁定屏幕", "解锁屏幕", "从睡眠恢复"};
+inline const QStringList modeTitles{"安静", "均衡", "性能", "自定义", "极致"};
 struct Step { const char *name, *command; };
 inline constexpr Step steps[]{
     {"安静模式", "mode quiet"}, {"均衡模式", "mode balanced"}, {"性能模式", "mode performance"},
@@ -580,12 +717,23 @@ inline constexpr Step steps[]{
     {"开启触摸板", "set touchpad on"}, {"关闭触摸板", "set touchpad off"},
     {"开启关机 USB 供电", "set usb-charging on"}, {"关闭关机 USB 供电", "set usb-charging off"},
     {"开启响应时间加速", "set overdrive on"}, {"关闭响应时间加速", "set overdrive off"},
-    {"等待 1 秒", "delay"}, {"显示主窗口", "show"}};
+    {"等待", "delay"}, {"显示主窗口", "show"}, {"显示通知", "notify"},
+    {"扬声器静音", "wpctl set-mute @DEFAULT_AUDIO_SINK@ 1"},
+    {"取消扬声器静音", "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0"},
+    {"麦克风静音", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1"},
+    {"取消麦克风静音", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0"},
+    {"扬声器音量", "volume"}, {"打开 Wi-Fi", "nmcli radio wifi on"},
+    {"关闭 Wi-Fi", "nmcli radio wifi off"}, {"关闭显示器", "kscreen-doctor --dpms off"},
+    {"打开显示器", "kscreen-doctor --dpms on"}, {"打开摄像头", "set camera on"},
+    {"关闭摄像头", "set camera off"}, {"屏幕亮度", "brightness"}};
 
 struct Sample {
   std::optional<bool> ac;
   int battery, screens;
   QTime clock;
+  llt::PowerMode mode = llt::PowerMode::Unknown;
+  std::optional<bool> hybrid{};
+  std::optional<QSet<QString>> processes{};
 };
 
 inline bool matches(const QVariantMap &rule, const std::optional<Sample> &previous, const Sample &now) {
@@ -602,6 +750,29 @@ inline bool matches(const QVariantMap &rule, const std::optional<Sample> &previo
     case Clock: return old.clock != now.clock && time == now.clock;
     case MoreScreens: return now.screens > old.screens;
     case FewerScreens: return now.screens < old.screens;
+    case Periodic: {
+      int minutes = rule.value("minutes").toInt();
+      return minutes > 0 && old.clock != now.clock && (now.clock.hour()*60 + now.clock.minute()) % minutes == 0;
+    }
+    case TimeRange: {
+      QTime end = rule.value("end").toTime();
+      auto within = [=](QTime t) {
+        return time < end ? (t >= time && t < end) : (t >= time || t < end);
+      };
+      return !within(old.clock) && within(now.clock);
+    }
+    case ProcessStart:
+    case ProcessExit: {
+      if (!old.processes || !now.processes) return false;
+      auto name = rule.value("process").toString();
+      bool before = old.processes->contains(name), after = now.processes->contains(name);
+      return before != after && after == (kind == ProcessStart);
+    }
+    case ModeChanged:
+      return old.mode != llt::PowerMode::Unknown && now.mode != llt::PowerMode::Unknown &&
+             now.mode != old.mode && int(now.mode) == rule.value("mode").toInt();
+    case HybridOn: return old.hybrid == false && now.hybrid == true;
+    case HybridOff: return old.hybrid == true && now.hybrid == false;
     default: return false;
   }
 }
@@ -615,7 +786,28 @@ inline bool checkTriggers() {
   if (!matches(rule, dc, ac) || matches(rule, missing, ac) || matches(rule, {}, ac)) return false;
   rule["trigger"] = Clock;
   rule["time"] = dc.clock;
-  return matches(rule, ac, dc) && !matches(rule, dc, dc);
+  if (!matches(rule, ac, dc) || matches(rule, dc, dc)) return false;
+  Sample a=ac, b=dc;
+  a.clock=QTime(21,59);
+  b.clock=QTime(22,0);
+  rule={{"trigger",TimeRange},{"time",b.clock},{"end",QTime(6,0)}};
+  if (!matches(rule,a,b) || matches(rule,b,a)) return false;
+  rule={{"trigger",Periodic},{"minutes",30}};
+  if (!matches(rule,a,b) || matches(rule,b,b)) return false;
+  a.processes=QSet<QString>{};
+  b.processes=QSet<QString>{"demo"};
+  rule={{"trigger",ProcessStart},{"process","demo"}};
+  if (!matches(rule,a,b) || matches(rule,missing,b)) return false;
+  rule["trigger"]=ProcessExit;
+  if (!matches(rule,b,a) || matches(rule,b,missing)) return false;
+  a.mode=llt::PowerMode::Balanced;
+  b.mode=llt::PowerMode::Performance;
+  rule={{"trigger",ModeChanged},{"mode",int(b.mode)}};
+  if (!matches(rule,a,b) || matches(rule,b,b)) return false;
+  a.hybrid=true;
+  b.hybrid=false;
+  rule["trigger"]=HybridOff;
+  return matches(rule,a,b) && !matches(rule,missing,b);
 }
 
 class Rules final : public QObject {
@@ -623,13 +815,16 @@ class Rules final : public QObject {
   ui::Card header;
   QVBoxLayout *cards;
   ui::Toggle *master;
+  QMenu *quick;
   QVariantList rules;
   std::optional<Sample> previous;
   QProcess process;
+  std::optional<llt::PowerMode> pendingMode;
   struct Job { QString name; QStringList commands; };
   QList<Job> queue;
 
   void populate(int) {
+    quick->clear();
     while (auto *item = cards->takeAt(0)) {
       if (item->widget()) item->widget()->deleteLater();
       delete item;
@@ -638,7 +833,7 @@ class Rules final : public QObject {
       if (manual) {
         cards->addSpacing(20);
         cards->addWidget(ui::label("快捷操作","title"));
-        cards->addWidget(ui::label("可手动运行下列操作。"));
+        cards->addWidget(ui::label("可从这里或系统托盘手动运行下列操作。"));
         cards->addSpacing(14);
       }
       for (int i=0;i<rules.size();++i) {
@@ -650,7 +845,13 @@ class Rules final : public QObject {
         if (!manual) detail+="  ·  "+triggers.value(kind);
         if (kind == Above || kind == Below) detail += rule.value("battery").toString() + "%";
         if (kind == Clock) detail += rule.value("time").toTime().toString("HH:mm");
-        if (!rule.value("enabled").toBool()) detail+="  ·  已停用";
+        if (kind == TimeRange) detail += " " + rule.value("time").toTime().toString("HH:mm") +
+                                      " – " + rule.value("end").toTime().toString("HH:mm");
+        if (kind == Periodic) detail += QString(" · 每 %1 分钟").arg(rule.value("minutes").toInt());
+        if (kind == ProcessStart || kind == ProcessExit) detail += " · " + rule.value("process").toString();
+        if (kind == ModeChanged) detail += " · " + modeTitles.value(rule.value("mode").toInt());
+        if (!manual && !rule.value("enabled").toBool()) detail+="  ·  已停用";
+        if (manual) quick->addAction(QString(title).replace("&","&&"),this,[this,rule]{ run(rule); });
         ui::Card card(cards,title,detail);
         auto *icon=ui::label(manual?"▷":"⤴");
         icon->setStyleSheet("font-size:22px;padding-right:10px;");
@@ -663,7 +864,14 @@ class Rules final : public QObject {
         cards->addWidget(tools);
         tools->hide();
         auto *line=new QHBoxLayout(tools);
-        line->addStretch();
+        auto *summary=ui::label("", "sub");
+        QStringList sequence;
+        for (auto cmd : rule.value("steps").toStringList())
+          for (auto step : steps)
+            if (cmd.section(':',0,0)==step.command) sequence << step.name;
+        summary->setText(sequence.join(" → "));
+        summary->setWordWrap(true);
+        line->addWidget(summary,1);
         auto button=[line,tools](QString text,auto fn){
           auto *b=new QPushButton(text);
           line->addWidget(b);
@@ -681,6 +889,13 @@ class Rules final : public QObject {
         }
         button("运行",[this,rule]{run(rule);});
         button("编辑",[this,i]{edit(i);});
+        button("复制",[this,i]{
+          auto copy=rules.at(i).toMap();
+          copy["name"]=copy.value("name").toString()+" · 副本";
+          copy["enabled"]=false;
+          rules.insert(i+1,copy);
+          save(i+1);
+        });
         button("删除",[this,i]{rules.removeAt(i);save(i);});
         connect(expand,&QToolButton::toggled,tools,[=](bool open){
           tools->setVisible(open);
@@ -694,6 +909,7 @@ class Rules final : public QObject {
       cards->addWidget(add,0,Qt::AlignRight);
       connect(add,&QPushButton::clicked,this,[this,manual]{edit(-1,manual);});
     }
+    quick->menuAction()->setVisible(!quick->isEmpty());
   }
 
   void save(int selected) {
@@ -727,9 +943,29 @@ class Rules final : public QObject {
     auto *time = new QTimeEdit(rule.value("time", QTime(9, 0)).toTime());
     time->setDisplayFormat("HH:mm");
     form->addRow("本地时间", time);
+    auto *end = new QTimeEdit(rule.value("end", QTime(18,0)).toTime());
+    end->setDisplayFormat("HH:mm");
+    form->addRow("结束时间",end);
+    auto *period = new QSpinBox;
+    period->setRange(1,1440);
+    period->setSuffix(" 分钟");
+    period->setValue(rule.value("minutes",30).toInt());
+    form->addRow("间隔（从午夜起）",period);
+    auto *program = new QLineEdit(rule.value("process").toString());
+    program->setPlaceholderText("可执行文件名，例如 firefox");
+    form->addRow("进程",program);
+    auto *mode = new QComboBox;
+    mode->addItems(modeTitles);
+    mode->setCurrentIndex(rule.value("mode",1).toInt());
+    form->addRow("模式",mode);
     auto showOptions = [=](int kind) {
+      form->setRowVisible(enabled,kind!=Manual);
+      form->setRowVisible(period,kind==Periodic);
+      form->setRowVisible(end,kind==TimeRange);
+      form->setRowVisible(program,kind==ProcessStart || kind==ProcessExit);
+      form->setRowVisible(mode,kind==ModeChanged);
       form->setRowVisible(battery, kind == Below || kind == Above);
-      form->setRowVisible(time, kind == Clock);
+      form->setRowVisible(time, kind == Clock || kind == TimeRange);
     };
     connect(trigger, &QComboBox::currentIndexChanged, &dialog, showOptions);
     showOptions(trigger->currentIndex());
@@ -746,22 +982,55 @@ class Rules final : public QObject {
     auto *list = new QListWidget;
     list->setDragDropMode(QAbstractItemView::InternalMove);
     form->addRow("执行顺序\n拖动排序", list);
-    auto append = [=](int i) {
-      auto *item = new QListWidgetItem(choice->itemText(i), list);
-      item->setData(Qt::UserRole, choice->itemData(i));
+    auto configure = [&](QListWidgetItem *item, QString command, bool ask) {
+      auto key=command.section(':',0,0);
+      auto argument=command.section(':',1);
+      int i=choice->findData(key);
+      if (i<0) return;
+      auto title=choice->itemText(i);
+      QString suffix;
+      if (key=="delay" || key=="volume" || key=="brightness") {
+        const bool delay=key=="delay";
+        suffix=delay?" 秒":"%";
+        int value=argument.isEmpty() ? (delay?1:50) : argument.toInt();
+        if (ask) {
+          bool ok=false;
+          value=QInputDialog::getInt(&dialog,title,delay?"秒":"百分比",value,
+                                     key=="volume"?0:1,delay?3600:100,1,&ok);
+          if (!ok) return;
+        }
+        argument=QString::number(value);
+      } else if (key=="notify" && ask) {
+        bool ok=false;
+        argument=QInputDialog::getText(&dialog,title,"通知内容",QLineEdit::Normal,argument,&ok).trimmed();
+        if (!ok || argument.isEmpty()) return;
+      }
+      if (!item) item=new QListWidgetItem(list);
+      item->setText(argument.isEmpty()?title:title+" · "+argument+suffix);
+      item->setData(Qt::UserRole,argument.isEmpty()?key:key+":"+argument);
       list->setCurrentItem(item);
     };
-    for (const auto &command : rule.value("steps").toStringList()) {
-      const int i = choice->findData(command);
-      if (i >= 0) append(i);
-    }
-    connect(add, &QPushButton::clicked, &dialog, [=] { append(choice->currentIndex()); });
+    for (const auto &command : rule.value("steps").toStringList()) configure(nullptr,command,false);
+    connect(add,&QPushButton::clicked,&dialog,[&]{ configure(nullptr,choice->currentData().toString(),true); });
+    connect(list,&QListWidget::itemDoubleClicked,&dialog,[&](QListWidgetItem *item){
+      configure(item,item->data(Qt::UserRole).toString(),true);
+    });
+    list->setToolTip("拖动调整顺序，双击修改动作参数");
     connect(remove, &QPushButton::clicked, &dialog, [=] { delete list->takeItem(list->currentRow()); });
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     form->addRow(buttons);
     auto validate = [=] {
-      buttons->button(QDialogButtonBox::Save)->setEnabled(!name->text().trimmed().isEmpty() && list->count() > 0);
+      int kind=trigger->currentIndex();
+      bool valid=!name->text().trimmed().isEmpty() && list->count()>0;
+      if (kind==ProcessStart || kind==ProcessExit)
+        valid &= !program->text().trimmed().isEmpty() && !program->text().contains('/');
+      if (kind==TimeRange) valid &= time->time()!=end->time();
+      buttons->button(QDialogButtonBox::Save)->setEnabled(valid);
     };
+    connect(trigger,&QComboBox::currentIndexChanged,&dialog,validate);
+    connect(time,&QTimeEdit::timeChanged,&dialog,validate);
+    connect(end,&QTimeEdit::timeChanged,&dialog,validate);
+    connect(program,&QLineEdit::textChanged,&dialog,validate);
     connect(name, &QLineEdit::textChanged, &dialog, validate);
     connect(list->model(), &QAbstractItemModel::rowsInserted, &dialog, validate);
     connect(list->model(), &QAbstractItemModel::rowsRemoved, &dialog, validate);
@@ -773,7 +1042,8 @@ class Rules final : public QObject {
     for (int i = 0; i < list->count(); ++i) commands << list->item(i)->data(Qt::UserRole).toString();
     QVariantMap updated{{"name", name->text().trimmed()}, {"trigger", trigger->currentIndex()},
                         {"time", time->time()}, {"battery", battery->value()}, {"enabled", enabled->isChecked()},
-                        {"steps", commands}};
+                        {"process",program->text().trimmed()},{"minutes",period->value()},
+                        {"mode",mode->currentIndex()},{"end",end->time()},{"steps", commands}};
     if (index < 0) {
       index = rules.size();
       rules.append(updated);
@@ -790,7 +1060,9 @@ class Rules final : public QObject {
       if (!queue.isEmpty()) next();
       return;
     }
-    auto command = job.commands.takeFirst();
+    const auto spec = job.commands.takeFirst();
+    const auto command = spec.section(':',0,0);
+    const auto argument = spec.section(':',1);
     for (auto step : steps) {
       if (command != step.command) continue;
       header.hint(job.name + " · " + step.name);
@@ -800,10 +1072,31 @@ class Rules final : public QObject {
         window->raise();
         window->activateWindow();
       }
-      if (command == "show" || command == "delay")
-        QTimer::singleShot(command == "delay" ? 1000 : 0, this, [this] { next(); });
-      else
-        process.start("/usr/bin/llt", command.split(' '));
+      if (command == "notify") {
+        auto *tray=header.box->window()->findChild<QSystemTrayIcon*>();
+        if (!tray || !QSystemTrayIcon::supportsMessages()) return next("桌面通知不可用");
+        tray->showMessage(job.name,argument);
+      }
+      if (command == "show" || command == "notify" || command == "delay") {
+        int seconds=command=="delay" ? qBound(1,argument.toInt(),3600) : 0;
+        QTimer::singleShot(seconds*1000,this,[this]{ next(); });
+        return;
+      }
+      auto args=command.split(' ');
+      QString program="llt";
+      if (command=="volume") {
+        program="wpctl";
+        args={"set-volume","@DEFAULT_AUDIO_SINK@",QString::number(qBound(0,argument.toInt(),100))+"%"};
+      } else if (command=="brightness") {
+        program="brightnessctl";
+        args={"--class=backlight","set",QString::number(qBound(1,argument.toInt(),100))+"%"};
+      } else if (args.first()=="wpctl" || args.first()=="nmcli" || args.first()=="kscreen-doctor") {
+        program=args.takeFirst();
+      }
+      const auto path="/usr/bin/"+program;
+      if (!QFileInfo(path).isExecutable()) return next("未安装 "+program);
+      if (command.startsWith("mode ")) pendingMode=llt::parse_power_mode(args.last().toStdString());
+      process.start(path,args);
       return;
     }
     next("未知动作");
@@ -815,22 +1108,43 @@ class Rules final : public QObject {
   }
 
  public:
-  Rules(QVBoxLayout *v, QSettings &prefs)
+  void dispatch(Trigger event) {
+    if (!master->isChecked()) return;
+    for (const auto &item : rules) {
+      auto rule=item.toMap();
+      if (rule.value("enabled").toBool() && rule.value("trigger").toInt()==event) run(rule);
+    }
+  }
+
+  Rules(QVBoxLayout *v, QSettings &prefs, QMenu *menu, bool test)
       : QObject(v), settings(prefs), header(v,"启用","自动操作需要 Lenovo Legion Toolkit 保持运行。"),
         cards(ui::column(nullptr,9)), master(header.add(new ui::Toggle("自动操作"))),
-        rules(settings.value("automation/rules").toList()) {
+        quick(menu->addMenu("快捷操作")), rules(settings.value("automation/rules").toList()) {
     master->setChecked(settings.value("automation/enabled",true).toBool());
     connect(master,&QCheckBox::toggled,this,[this](bool on){ settings.setValue("automation/enabled",on); });
     v->addSpacing(18);
     v->addLayout(cards);
     populate(0);
+    if (!test) {
+      // Bridge boolean D-Bus signals through a Qt slot without a custom QObject meta-object.
+      auto *locked=new QAction(this);
+      locked->setCheckable(true);
+      connect(locked,&QAction::toggled,this,[this](bool value){ dispatch(value?Locked:Unlocked); });
+      QDBusConnection::sessionBus().connect("org.freedesktop.ScreenSaver","/ScreenSaver",
+          "org.freedesktop.ScreenSaver","ActiveChanged",locked,SLOT(setChecked(bool)));
+      auto *sleeping=new QAction(this);
+      sleeping->setCheckable(true);
+      connect(sleeping,&QAction::toggled,this,[this](bool value){ if(!value) dispatch(Resume); });
+      QDBusConnection::systemBus().connect("org.freedesktop.login1","/org/freedesktop/login1",
+          "org.freedesktop.login1.Manager","PrepareForSleep",sleeping,SLOT(setChecked(bool)));
+    }
     connect(&process, &QProcess::finished, this, [this](int rc, QProcess::ExitStatus status) {
       auto error = QString::fromUtf8(process.readAllStandardError()).trimmed();
       if (!rc && status == QProcess::NormalExit) next();
-      else next(error.isEmpty() ? QString("动作失败") : error);
+      else { pendingMode.reset(); next(error.isEmpty() ? QString("动作失败") : error); }
     });
     connect(&process, &QProcess::errorOccurred, this, [this](auto error) {
-      if (error == QProcess::FailedToStart) next(process.errorString());
+      if (error == QProcess::FailedToStart) { pendingMode.reset(); next(process.errorString()); }
     });
     v->addWidget(ui::label("系统服务", "group"));
   }
@@ -838,7 +1152,29 @@ class Rules final : public QObject {
   void sample(const llt::SystemSnapshot &s) {
     const auto now = QTime::currentTime();
     Sample current{s.battery.ac_online, s.battery.capacity_pct, int(QGuiApplication::screens().size()),
-                   QTime(now.hour(), now.minute())};
+                   QTime(now.hour(), now.minute()),s.power_mode,s.gpu.hybrid_mode};
+    if (pendingMode && current.mode==*pendingMode) {
+      // An automation action must not repeatedly trigger its own power-mode rules.
+      if (previous) previous->mode=current.mode;
+      pendingMode.reset();
+    } else if (process.state()==QProcess::NotRunning) pendingMode.reset();
+    if (master->isChecked()) {
+      for (const auto &item : rules) {
+        auto rule=item.toMap();
+        int kind=rule.value("trigger").toInt();
+        if (!rule.value("enabled").toBool() || (kind!=ProcessStart && kind!=ProcessExit)) continue;
+        QDir proc(qEnvironmentVariable("LLT_PROC_ROOT","/proc"));
+        auto pids=proc.entryList({"[0-9]*"},QDir::Dirs|QDir::NoDotAndDotDot,QDir::Unsorted);
+        if (pids.isEmpty()) break;
+        current.processes.emplace();
+        for (const auto &pid : pids) {
+          auto path=proc.filePath(pid+"/exe");
+          QString target=QFile::symLinkTarget(path);
+          if (!target.isEmpty()) current.processes->insert(QFileInfo(target).fileName());
+        }
+        break;
+      }
+    }
     for (const auto &item : rules) {
       auto rule = item.toMap();
       if (master->isChecked() && rule.value("enabled").toBool() && matches(rule, previous, current)) run(rule);
@@ -848,12 +1184,12 @@ class Rules final : public QObject {
 };
 }  // namespace automation
 
-inline auto addSessionRules(QVBoxLayout *v, QSettings &settings, bool test) {
+inline auto addSessionRules(QVBoxLayout *v, QSettings &settings, bool test, QMenu *menu) {
   auto *intro = ui::label("启用后，每当状态发生变化，工具箱会从上到下检查所有操作，执行符合当前条件的操作。");
   intro->setWordWrap(true);
   v->addWidget(intro);
   v->addSpacing(18);
-  auto *rules = new automation::Rules(v, settings);
+  auto *rules = new automation::Rules(v, settings, menu, test);
   return [rules, test](const llt::SystemSnapshot &snapshot) {
     if (!test) rules->sample(snapshot);
   };

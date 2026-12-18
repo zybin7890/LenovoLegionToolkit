@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 2.1.1 LANGUAGES C CXX)
+project(lenovo_legion_toolkit VERSION 2.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,6 +63,7 @@ target_link_libraries(legion-toolkit-cli PRIVATE
 if(LLT_BUILD_GUI)
   add_executable(legion-toolkit
     src/gui/main.cpp
+    src/gui/lamp_editor.cpp
     src/gui/extras.hpp
     src/gui/machine.c
   )
@@ -83,6 +84,10 @@ endif()
 
 if(LLT_BUILD_TESTS)
   enable_testing()
+
+  add_executable(test_lamp tests/test_lamp.cpp)
+  target_link_libraries(test_lamp PRIVATE llt_compile_options Threads::Threads)
+  add_test(NAME test_lamp COMMAND test_lamp)
 
   add_executable(test_llt_core tests/test_llt_core.cpp)
   target_link_libraries(test_llt_core PRIVATE llt_core llt_compile_options)

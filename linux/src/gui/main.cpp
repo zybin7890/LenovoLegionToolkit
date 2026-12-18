@@ -1,3 +1,8 @@
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
+#include <QPointer>
 #include "llt/config.hpp"
 #include "llt/controller.hpp"
 #include "widgets.hpp"
@@ -16,6 +21,8 @@
 #include <QButtonGroup>
 #include <QCloseEvent>
 #include <QColorDialog>
+#include <QFileDialog>
+#include <QStyleHints>
 #include <QComboBox>
 #include <QFile>
 #include <QDir>
@@ -40,6 +47,9 @@
 #include <algorithm>
 #include <functional>
 #include <iostream>
+
+QVBoxLayout* addLampEditor(QVBoxLayout*, bool);
+bool lampEditorSelfTest();
 
 namespace {
 using namespace ui;
@@ -68,7 +78,10 @@ QSpinBox* spin(int lo, int hi, int value) {
 struct Readings {
   quint64 total{}, idle{};
   QString clock, memory, model, capacity, remaining, design, runtime;
-  int memoryPct = -1;
+  QString cpuName, gpuName, gpuClock, cpuPower, gpuPower, vram;
+  int memoryPct = -1, cpuClockPct = -1, gpuPct = -1, vramPct = -1, gpuClockPct = -1;
+  qint64 energy = -1, sampledAt = 0;
+  std::array<std::optional<double>, 2> disks{};
 };
 
 QByteArray readValue(const QString& path) {
@@ -76,7 +89,8 @@ QByteArray readValue(const QString& path) {
   return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed() : QByteArray{};
 }
 
-Readings readMetrics(const BatteryTelemetry& b) {
+Readings readMetrics(const SystemSnapshot& snapshot) {
+  const auto& b = snapshot.battery;
   Readings r;
   const auto proc = qEnvironmentVariable("LLT_PROC_ROOT", "/proc");
   const auto sys = qEnvironmentVariable("LLT_SYSFS_ROOT", "/sys");
@@ -95,8 +109,109 @@ Readings readMetrics(const BatteryTelemetry& b) {
   }
   if (total > 0 && available >= 0 && available <= total) {
     r.memoryPct = qRound(100 * (total - available) / total);
-    r.memory = QString("%1 / %2 GiB").arg((total - available) / 1048576, 0, 'f', 1)
+    r.memory = QString("%1/%2 GiB").arg((total - available) / 1048576, 0, 'f', 1)
                    .arg(total / 1048576, 0, 'f', 1);
+  }
+  for (const auto& line : readValue(proc + "/cpuinfo").split('\n')) {
+    if (!line.startsWith("model name")) continue;
+    r.cpuName = QString::fromUtf8(line).section(':', 1).simplified();
+    r.cpuName.remove("(R)").remove("(TM)").remove(" CPU").remove(" Processor");
+    r.cpuName = r.cpuName.section(" @ ", 0, 0).section(" with Radeon", 0, 0);
+    break;
+  }
+  const auto maxKhz = readValue(sys + "/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").toDouble();
+  if (khz > 0 && maxKhz > 0) r.cpuClockPct = qRound(100 * khz / maxKhz);
+
+  auto power = [](const QString& dir) -> QString {
+    for (const auto* file : {"power1_average", "power1_input"}) {
+      bool ok = false;
+      double uw = readValue(dir + file).toDouble(&ok);
+      if (ok && uw >= 0) return QString::number(uw / 1e6, 'f', 0) + " W";
+    }
+    return {};
+  };
+  int diskIndex = 0;
+  const QDir monitors(sys + "/class/hwmon");
+  for (const auto& node : monitors.entryList({"hwmon*"}, QDir::Dirs, QDir::Name)) {
+    const auto dir = monitors.filePath(node) + "/";
+    auto name = readValue(dir + "name");
+    if (name == "k10temp" || name == "zenpower" || name == "coretemp") {
+      if (r.cpuPower.isEmpty()) r.cpuPower = power(dir);
+    }
+    if ((name == "nvme" || name == "drivetemp") && diskIndex < 2) {
+      // One composite temperature per physical controller, not one per NAND sensor.
+      bool ok = false;
+      const auto temp = readValue(dir + "temp1_input").toDouble(&ok);
+      if (ok) r.disks[diskIndex] = temp / 1000;
+      ++diskIndex;
+    }
+  }
+  if (r.cpuPower.isEmpty()) {
+    for (const auto* zone : {"intel-rapl:0", "amd-rapl:0"}) {
+      auto path = sys + "/class/powercap/" + zone + "/";
+      if (!readValue(path + "name").startsWith("package")) continue;
+      bool ok = false;
+      auto energy = readValue(path + "energy_uj").toLongLong(&ok);
+      if (!ok || energy < 0) continue;
+      QElapsedTimer timer;
+      timer.start();
+      r.sampledAt = timer.msecsSinceReference();
+      r.energy = energy;
+      break;
+    }
+  }
+
+  const GpuDeviceInfo* selected = nullptr;
+  int priority = -1;
+  for (const auto& device : snapshot.gpu.devices) {
+    const auto pci = sys + "/bus/pci/devices/" + str(device.slot) + "/";
+    const int rank = device.vendor_id == "0x10de" ? 2 : readValue(pci + "boot_vga") == "0" ? 1 : 0;
+    if (rank > priority) {
+      selected = &device;
+      priority = rank;
+    }
+  }
+  if (selected) {
+    const auto& g = *selected;
+    r.gpuName = str(g.driver_model).remove("NVIDIA ").remove(" Laptop GPU");
+    if (r.gpuName.isEmpty()) r.gpuName = str(g.vendor_name + " " + g.device_id);
+    const auto pci = sys + "/bus/pci/devices/" + str(g.slot) + "/";
+    // Never invoke management tools or open DRM nodes to poll a sleeping GPU.
+    auto awake = [&] {
+      if (g.runtime_status != "active" || readValue(pci + "power/runtime_status") != "active") return false;
+      const auto state = readValue(pci + "power_state");
+      return state.isEmpty() || state == "D0";
+    };
+    if (awake()) {
+      bool ok = false;
+      const int busy = readValue(pci + "gpu_busy_percent").toInt(&ok);
+      if (ok && busy >= 0 && busy <= 100) r.gpuPct = busy;
+      const double bytes = readValue(pci + "mem_info_vram_total").toDouble();
+      const double used = readValue(pci + "mem_info_vram_used").toDouble(&ok);
+      if (ok && bytes > 0 && used >= 0 && used <= bytes) {
+        r.vramPct = qRound(100 * used / bytes);
+        r.vram = QString("%1/%2 GiB").arg(used / 1073741824., 0, 'f', 1).arg(bytes / 1073741824., 0, 'f', 1);
+      }
+      QDir gpuMonitors(pci + "hwmon");
+      for (const auto& node : gpuMonitors.entryList({"hwmon*"}, QDir::Dirs)) {
+        const auto dir = gpuMonitors.filePath(node) + "/";
+        if (!awake()) break;
+        r.gpuPower = power(dir);
+        if (!awake()) break;
+        auto hz = readValue(dir + "freq1_input").toDouble();
+        if (hz > 0) r.gpuClock = QString::number(hz / 1e6, 'f', 0) + " MHz";
+        break;
+      }
+      if (!g.drm_card.empty() && awake()) {
+        const auto card = sys + "/class/drm/" + str(g.drm_card) + "/";
+        const auto mhz = readValue(card + "gt_cur_freq_mhz").toDouble();
+        const auto maxMhz = readValue(card + "gt_max_freq_mhz").toDouble();
+        if (mhz > 0) {
+          r.gpuClock = QString::number(mhz, 'f', 0) + " MHz";
+          if (maxMhz > 0) r.gpuClockPct = qRound(100 * mhz / maxMhz);
+        }
+      }
+    }
   }
   if (!b.present || b.name.empty()) return r;
   const auto path = sys + "/class/power_supply/" + str(b.name) + "/";
@@ -121,7 +236,6 @@ Readings readMetrics(const BatteryTelemetry& b) {
   }
   return r;
 }
-
 struct Update {
   Readings readings;
   SystemSnapshot snap;
@@ -153,7 +267,12 @@ class Window final : public QWidget {
   QGridLayout* tiles = new QGridLayout(sensors);
   std::array<QFrame*, 4> panels{};
   std::vector<std::function<void(const SystemSnapshot&)>> render;
-  Toggle *autoEnabled = nullptr, *themeToggle = nullptr;
+  Toggle* autoEnabled = nullptr;
+  QComboBox* themeChoice = nullptr;
+  Wallpaper* wallpaper = nullptr;
+  QColor accent;
+  const QColor desktopAccent = qApp->palette().color(QPalette::Highlight);
+  bool compact = false;
   QComboBox* profile = nullptr;
 
   void showMessage(QString text, bool error = false) {
@@ -184,7 +303,7 @@ class Window final : public QWidget {
       LegionController ctl;
       Result result = job ? job(ctl) : Result{};
       auto snap = ctl.get_snapshot();
-      return Update{readMetrics(snap.battery), std::move(snap), ctl.using_daemon(), std::move(result)};
+      return Update{readMetrics(snap), std::move(snap), ctl.using_daemon(), std::move(result)};
     }));
   }
   bool busy = false;
@@ -255,7 +374,23 @@ class Window final : public QWidget {
   }
 
   void applyTheme() {
-    theme(dark);
+    int mode = themeChoice->currentIndex();
+    auto scheme = QGuiApplication::styleHints()->colorScheme();
+    dark = mode == 2 || (mode == 0 && scheme != Qt::ColorScheme::Light);
+    theme(dark,accent,!wallpaper->image.isNull(),compact);
+    for (auto* frame : findChildren<QFrame*>("card")) {
+      frame->setMinimumHeight(compact ? 56 : 84);
+      if (frame->layout()) frame->layout()->setContentsMargins(
+        compact ? QMargins(12,6,12,6) : QMargins(19,15,19,15));
+    }
+    for (int i=0;i<pages->count();++i) {
+      if (auto* scroll = qobject_cast<QScrollArea*>(pages->widget(i))) {
+        scroll->setObjectName("pageScroll");
+        scroll->viewport()->setObjectName("pageViewport");
+        scroll->viewport()->setAutoFillBackground(false);
+        scroll->widget()->setAutoFillBackground(false);
+      }
+    }
     for (auto* b : findChildren<QPushButton*>()) {
       auto id = b->property("categoryIcon");
       if (id.isValid()) b->setIcon(symbol(id.toInt(),qApp->palette().color(QPalette::WindowText)));
@@ -287,7 +422,21 @@ class Window final : public QWidget {
     for (auto* b : nav->buttons()) b->setFixedHeight(std::clamp((height()-62)/9, 45, 76));
     layoutGroups();
   }
+  void rememberGeometry() {
+    if (!test && settings.value("remember",false).toBool())
+      settings.setValue("windowGeometry", saveGeometry());
+  }
+  void changeEvent(QEvent* e) override {
+    QWidget::changeEvent(e);
+    if (e->type()==QEvent::WindowStateChange && isMinimized() &&
+        settings.value("minimizeTray", false).toBool()) {
+      QTimer::singleShot(0,this,[this] {
+        if (isMinimized() && tray->isVisible() && QSystemTrayIcon::isSystemTrayAvailable()) hide();
+      });
+    }
+  }
   void closeEvent(QCloseEvent* e) override {
+    rememberGeometry();
     if (tray->isVisible() && QSystemTrayIcon::isSystemTrayAvailable() &&
         settings.value("tray", true).toBool()) {
       hide();
@@ -320,7 +469,7 @@ class Window final : public QWidget {
 
   void dashboard(QVBoxLayout* v) {
     tiles->setContentsMargins(0, 0, 0, 0);
-    tiles->setSpacing(10);
+    tiles->setSpacing(12);
     v->addWidget(sensors);
     sensors->setVisible(settings.value("sensors", true).toBool());
     const QStringList headings{"CPU", "GPU", "主板", "内存"};
@@ -333,12 +482,27 @@ class Window final : public QWidget {
       }
     };
     std::array<QVBoxLayout*, 4> cols;
+    class ModelName final : public QLabel {
+     public:
+      ModelName() { setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred); }
+      void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setPen(palette().color(QPalette::WindowText));
+        p.drawText(rect(), Qt::AlignRight | Qt::AlignVCenter,
+                   fontMetrics().elidedText(text(), Qt::ElideLeft, width()));
+      }
+    };
+    std::array<ModelName*, 2> models{};
     for (int i = 0; i < 4; ++i) {
       panels[i] = new QFrame;
       panels[i]->setObjectName("card");
-      auto* col = cols[i] = column(panels[i], 7);
+      auto* col = cols[i] = column(panels[i], 6);
       col->setContentsMargins(15, 13, 15, 16);
-      col->addWidget(label(headings[i], "sensorTitle"));
+      auto* top = new QHBoxLayout;
+      col->addLayout(top);
+      top->addWidget(label(headings[i], "sensorTitle"));
+      if (i < 2) top->addWidget(models[i] = new ModelName, 1);
+      col->addSpacing(i < 2 ? 3 : 0);
     }
     auto row = [&](int i, QString name, bool gauge = true) {
       auto* line = new QHBoxLayout;
@@ -352,7 +516,7 @@ class Window final : public QWidget {
       if (gauge) {
         bar = new QProgressBar;
         bar->setTextVisible(false);
-        bar->setFixedSize(48,7);
+        bar->setFixedSize(50,7);
         bar->setStyleSheet("QProgressBar{background:#dcdcdc;border:0;}QProgressBar::chunk{background:#008aca;}");
         line->addWidget(bar);
       }
@@ -367,54 +531,84 @@ class Window final : public QWidget {
       cols[i]->addWidget(line);
       cols[i]->addWidget(label(title,"sensorTitle"));
     };
-    auto cpu = row(0,"使用率"), freq = row(0,"核心频率",false);
-    auto fan0 = row(0,"风扇"), temp0 = row(0,"温度");
-    auto gpuStatus = row(1,"工作状态",false), fan1 = row(1,"风扇"), temp1 = row(1,"核心温度");
-    auto tasks = row(1,"占用进程",false);
-    auto fan2 = row(2,"风扇"), temp2 = row(2,"温度");
+    auto cpu = row(0,"使用率"), freq = row(0,"核心频率");
+    auto fan0 = row(0,"风扇"), temp0 = row(0,"温度"), watts0 = row(0,"功耗",false);
+    auto gpuUtil = row(1,"使用率"), vram = row(1,"显存使用率"), gpuFreq = row(1,"核心频率");
+    auto fan1 = row(1,"风扇");
+    auto* pair = new QHBoxLayout;
+    cols[1]->addLayout(pair);
+    pair->addWidget(label("核心温度","sub"));
+    pair->addStretch();
+    Meter temp1{label("—"),nullptr}, vramTemp{label("—"),nullptr};
+    pair->addWidget(temp1.text);
+    pair->addSpacing(8);
+    pair->addWidget(label("显存温度","sub"));
+    pair->addStretch();
+    pair->addWidget(vramTemp.text);
+    auto watts1 = row(1,"功耗",false);
+    auto fan2 = row(2,"风扇"), temp2 = row(2,"PCH 温度");
     split(2,"电池");
     auto ac = row(2,"状态",false), level = row(2,"电量");
-    auto ram = row(3,"使用率"), used = row(3,"容量",false);
+    auto ram = row(3,"使用率"), ramTemp = row(3,"温度");
     split(3,"磁盘");
-    auto disk = row(3,"最高温度");
+    std::array<Meter,2> disks{row(3,"磁盘 1 温度"), row(3,"磁盘 2 温度")};
     for (auto* col : cols) col->addStretch();
-    render.emplace_back([=, this](const SystemSnapshot& s) {
+    render.emplace_back([=, this, lastEnergy = qint64(-1), lastTime = qint64(0)](const SystemSnapshot& s) mutable {
       auto pct = [](int n) { return n < 0 ? QString("—") : QString::number(n) + "%"; };
+      auto name = [](ModelName* field, const QString& value) {
+        field->setText(value);
+        field->setToolTip(value);
+      };
+      name(models[0], metrics.cpuName);
+      name(models[1], metrics.gpuName);
       cpu.set(pct(cpuPct),cpuPct);
-      freq.set(metrics.clock);
-      ram.set(pct(metrics.memoryPct),metrics.memoryPct);
-      used.set(metrics.memory);
+      freq.set(metrics.clock, metrics.cpuClockPct);
+      auto cpuPower = metrics.cpuPower;
+      if (lastEnergy >= 0 && metrics.energy >= lastEnergy && metrics.sampledAt > lastTime)
+        cpuPower = QString::number(double(metrics.energy - lastEnergy) /
+                                  (1000. * double(metrics.sampledAt - lastTime)), 'f', 0) + " W";
+      lastEnergy = metrics.energy;
+      lastTime = metrics.sampledAt;
+      watts0.set(cpuPower);
+      gpuUtil.set(pct(metrics.gpuPct), metrics.gpuPct);
+      gpuFreq.set(metrics.gpuClock, metrics.gpuClockPct);
+      vram.set(pct(metrics.vramPct), metrics.vramPct);
+      vram.text->setToolTip(metrics.vram);
+      watts1.set(metrics.gpuPower);
+      ram.set(metrics.memory,metrics.memoryPct);
+      ram.text->setToolTip(pct(metrics.memoryPct));
       const auto& b = s.battery;
       ac.set(b.ac_online ? (*b.ac_online ? "已接通电源" : "使用电池") :
              b.status == "Discharging" ? "放电中" : "—");
       level.set(pct(b.capacity_pct),b.capacity_pct);
-      QString state;
-      for (const auto& dev : s.gpu.devices) {
-        state = str(dev.power_state);
-        if (dev.vendor_id == "0x10de") break;
-      }
-      gpuStatus.set(state);
-      tasks.set(QString::number(s.gpu.blockers.size()));
-      std::array<std::optional<double>, 4> hottest{};
+      std::array<std::optional<double>, 5> hottest{};
       for (const auto& t : s.thermals.temps) {
-        auto name = str(t.hwmon_name + " " + t.label).toLower();
-        int i = name.contains("gpu") || name.contains("nvidia") ? 1 :
-                name.contains("nvme") || name.contains("drivetemp") ? 3 :
-                name.contains("coretemp") || name.contains("k10temp") || name.contains("cpu") ? 0 : 2;
-        if (!hottest[i] || t.celsius > *hottest[i]) hottest[i] = t.celsius;
+        auto id = str(t.hwmon_name + " " + t.label).toLower();
+        int i = -1;
+        if (id.contains("gpu") || id.contains("nvidia") || id.contains("nouveau"))
+          i = id.contains("mem") || id.contains("vram") ? 4 : 1;
+        else if (id.contains("coretemp") || id.contains("k10temp") || id.contains("cpu") ||
+                 id.contains("zenpower")) i = 0;
+        else if (id.contains("pch") || id.contains("chipset")) i = 2;
+        else if (id.contains("dimm") || id.contains("spd5118") || id.contains("jc42") ||
+                 id.contains("ddr")) i = 3;
+        if (i >= 0 && (!hottest[i] || t.celsius > *hottest[i])) hottest[i] = t.celsius;
       }
       std::array<Meter, 3> fans{fan0,fan1,fan2};
       for (auto m : fans) m.set({});
       for (const auto& f : s.thermals.fans) {
-        auto name = str(f.label).toLower();
-        int i = name.contains("gpu") ? 1 : name.contains("cpu") ? 0 : 2;
+        auto id = str(f.hwmon_name + " " + f.label).toLower();
+        int i = id.contains("gpu") || id.contains("nvidia") || id.contains("nouveau") ? 1 :
+                id.contains("cpu") ? 0 : 2;
         fans[i].set(QString::number(f.rpm) + " RPM",
                     f.max_rpm.value_or(0) > 0 ? 100*f.rpm / *f.max_rpm : -1);
       }
-      std::array<Meter, 4> temperatures{temp0,temp1,temp2,disk};
-      for (int i=0; i<4; ++i)
-        temperatures[i].set(hottest[i] ? QString::number(*hottest[i], 'f', 0)+" °C" : "—",
-                            qRound(hottest[i].value_or(0)));
+      auto temperature = [](Meter m, std::optional<double> degrees) {
+        m.set(degrees ? QString::number(*degrees, 'f', 0)+" °C" : "—", qRound(degrees.value_or(0)));
+      };
+      std::array<Meter,5> temps{temp0,temp1,temp2,ramTemp,vramTemp};
+      for (int i = 0; i < 5; ++i) temperature(temps[i], hottest[i]);
+      for (int i = 0; i < 2; ++i) temperature(disks[i], metrics.disks[i]);
     });
     groups = new QGridLayout;
     groups->setSpacing(20);
@@ -530,18 +724,8 @@ class Window final : public QWidget {
       for (const auto& b : g.blockers) tasks << QString("%1   PID %2").arg(str(b.name)).arg(b.pid);
       blockers.hint(tasks.isEmpty() ? "未检测到占用" : tasks.join('\n'));
     });
-    Card screen(display, "分辨率和刷新率");
+    Card screen(display, "显示器");
     screen.icon(11);
-    render.emplace_back([this, screen](const auto&) {
-      auto* out = this->screen();
-      if (!out) return;
-      auto size = out->size() * out->devicePixelRatio();
-      screen.hint(QString("%1 × %2   ·   %3 Hz   ·   %4%")
-                      .arg(size.width())
-                      .arg(size.height())
-                      .arg(qRound(out->refreshRate()))
-                      .arg(qRound(out->devicePixelRatio() * 100)));
-    });
     auto* kcm = screen.add(new QPushButton("显示设置"));
     auto kcmshell = QStandardPaths::findExecutable("kcmshell6");
     kcm->setEnabled(!kcmshell.isEmpty());
@@ -549,6 +733,240 @@ class Window final : public QWidget {
       if (!QProcess::startDetached(kcmshell, {"kcm_kscreen"}))
         showMessage("无法打开 KDE 显示设置", true);
     });
+
+    class DisplayControls final : public QObject {
+      Window *owner;
+      ui::Card screen, resolution, frequency, backlight, power;
+      QComboBox *sizes, *rates;
+      QSlider *brightness;
+      QPushButton *off;
+      QString doctor = QStandardPaths::findExecutable("kscreen-doctor");
+      QString lightTool = QStandardPaths::findExecutable("brightnessctl");
+      QString panel;
+      QElapsedTimer last;
+      bool busy = false, probing = false;
+      QJsonObject output;
+      using Done = std::function<void(bool,QByteArray)>;
+
+      void command(QString path, QStringList args, Done done) {
+        auto *proc = new QProcess(this);
+        auto *timeout = new QTimer(proc);
+        timeout->setSingleShot(true);
+        connect(timeout,&QTimer::timeout,proc,&QProcess::kill);
+        connect(proc,&QProcess::errorOccurred,this,[=](auto err) {
+          if (err != QProcess::FailedToStart) return;
+          proc->deleteLater();
+          done(false,{});
+        });
+        connect(proc,&QProcess::finished,this,[=](int code,QProcess::ExitStatus status) {
+          proc->deleteLater();
+          done(!code && status == QProcess::NormalExit, proc->readAllStandardOutput());
+        });
+        timeout->start(5000);
+        proc->start(path,args);
+      }
+
+      static QString sizeText(const QJsonObject& mode) {
+        auto size = mode["size"].toObject();
+        int w = size["width"].toInt(), h = size["height"].toInt();
+        return w>0 && h>0 ? QString("%1 × %2").arg(w).arg(h) : QString();
+      }
+
+      static QString modeId(const QJsonObject& data) {
+        return data["currentModeId"].toVariant().toString();
+      }
+
+      static QString id(const QJsonObject& mode) {
+        return mode["id"].toVariant().toString();
+      }
+
+      void inspect(QString name, std::function<void(QJsonObject)> callback) {
+        command(doctor,{"-j"},[=](bool ok,QByteArray data){
+          if (ok) {
+            auto outputs = QJsonDocument::fromJson(data).object()["outputs"].toArray();
+            for (auto item : outputs) {
+              auto o = item.toObject();
+              if (o["connected"].toBool() && o["enabled"].toBool() && o["name"].toString()==name) {
+                callback(o);
+                return;
+              }
+            }
+          }
+          callback({});
+        });
+      }
+
+      void fill(QJsonObject data) {
+        output=data;
+        sizes->clear();
+        rates->clear();
+        const auto current=modeId(data);
+        QJsonObject active;
+        const auto modes=data["modes"].toArray();
+        for (auto item:modes) {
+          auto m=item.toObject();
+          auto text=sizeText(m);
+          if (text.isEmpty() || id(m).isEmpty() || id(m).contains('.') || m["refreshRate"].toDouble()<=0) continue;
+          if (sizes->findText(text)<0) sizes->addItem(text);
+          if (id(m)==current) active=m;
+        }
+        if (!active.isEmpty()) {
+          sizes->setCurrentText(sizeText(active));
+          for (auto item:modes) {
+            auto m=item.toObject();
+            const double hz=m["refreshRate"].toDouble();
+            if (sizeText(m)!=sizes->currentText() || id(m).isEmpty() || id(m).contains('.') || hz<=0) continue;
+            rates->addItem(QString::number(hz,'f',2)+" Hz",id(m));
+          }
+          rates->setCurrentIndex(rates->findData(current));
+        }
+        resolution.box->setVisible(!active.isEmpty());
+        frequency.box->setVisible(!active.isEmpty());
+        sizes->setEnabled(sizes->count()>1);
+        rates->setEnabled(rates->count()>1);
+      }
+
+      void finish(QString error={}) {
+        if (!error.isEmpty()) owner->showMessage(error,true);
+        busy=false;
+        last.invalidate();
+        refresh();
+      }
+
+      void change(QString desired) {
+        const QString name=output["name"].toString(), old=modeId(output);
+        if (busy || desired==old || desired.isEmpty() || old.isEmpty() || name.isEmpty()) return;
+        busy=true;
+        sizes->setEnabled(false);
+        rates->setEnabled(false);
+        inspect(name,[=,this](QJsonObject before) {
+          const auto modes=before["modes"].toArray();
+          bool supported=false;
+          for (auto item:modes) if (id(item.toObject())==desired) supported=true;
+          if (modeId(before)!=old || modes!=output["modes"].toArray() || !supported)
+            return finish("显示器配置已变化，请重新选择。");
+          const QString prefix="output."+name+".mode.";
+          command(doctor,{prefix+desired},[=,this](bool applied,QByteArray) {
+            inspect(name,[=,this](QJsonObject after) {
+              if (modeId(after)==old) return finish("显示模式未生效。");
+              if (applied && modeId(after)==desired) {
+                QMessageBox ask(QMessageBox::Question,"显示设置","保留新的显示模式？",
+                                QMessageBox::Yes|QMessageBox::No,owner);
+                ask.setDefaultButton(QMessageBox::No);
+                ask.button(QMessageBox::Yes)->setText("保留");
+                ask.button(QMessageBox::No)->setText("还原");
+                QTimer timer;
+                int seconds=15;
+                ask.setInformativeText("15 秒后自动还原。");
+                connect(&timer,&QTimer::timeout,&ask,[&]{
+                  ask.setInformativeText(QString("%1 秒后自动还原。").arg(--seconds));
+                  if (!seconds) ask.reject();
+                });
+                timer.start(1000);
+                if (ask.exec()==QMessageBox::Yes) return finish();
+              }
+              command(doctor,{prefix+old},[=,this](bool,QByteArray){
+                inspect(name,[=,this](QJsonObject restored){
+                  finish(modeId(restored)==old ? QString() : QString("无法确认已还原，请检查 KDE 显示设置。"));
+                });
+              });
+            });
+          });
+        });
+      }
+
+      void readBrightness() {
+        if (lightTool.isEmpty() || brightness->isSliderDown()) return;
+        auto root=qEnvironmentVariable("LLT_SYSFS_ROOT","/sys")+"/class/backlight";
+        auto devices=QDir(root).entryList(QDir::Dirs|QDir::NoDotAndDotDot);
+        panel=devices.value(0);
+        auto read=[&](QString attr){
+          QFile f(root+"/"+panel+"/"+attr);
+          bool valid=false;
+          int n=f.open(QIODevice::ReadOnly) ? f.readAll().trimmed().toInt(&valid) : -1;
+          return valid?n:-1;
+        };
+        int max=read("max_brightness"), value=read("brightness");
+        bool valid=!panel.isEmpty() && max>0 && value>=0 && value<=max;
+        backlight.box->setVisible(valid);
+        if (valid) {
+          QSignalBlocker block(brightness);
+          brightness->setValue(qRound(100.0*value/max));
+          backlight.hint(QString("%1%").arg(brightness->value()));
+        }
+      }
+
+     public:
+      DisplayControls(Window* win,QVBoxLayout* v,ui::Card card)
+          : QObject(v), owner(win), screen(card), resolution(v,"分辨率"), frequency(v,"刷新率"),
+            backlight(v,"内置屏幕亮度"), power(v,"关闭显示器"),
+            sizes(resolution.add(new QComboBox)), rates(frequency.add(new QComboBox)),
+            brightness(backlight.add(new QSlider(Qt::Horizontal))), off(power.add(new QPushButton("关闭"))) {
+        for(auto box:{resolution.box,frequency.box,backlight.box,power.box}) box->hide();
+        for(auto combo:{sizes,rates}) combo->setMinimumWidth(154);
+        brightness->setRange(1,100);
+        brightness->setMinimumWidth(154);
+        brightness->setTracking(false);
+        connect(brightness,&QSlider::valueChanged,this,[this](int n){
+          brightness->setEnabled(false);
+          command(lightTool,{"--class=backlight","--device="+panel,"set",QString::number(n)+"%"},
+                  [this](bool ok,QByteArray){
+                    brightness->setEnabled(true);
+                    if (!ok) owner->showMessage("调节背光失败，请检查设备权限。",true);
+                    readBrightness();
+                  });
+        });
+        connect(rates,&QComboBox::activated,this,[this](int i){ change(rates->itemData(i).toString()); });
+        connect(sizes,&QComboBox::activated,this,[this](int i){
+          double current=0, distance=1e6;
+          QString chosen;
+          const auto modes=output["modes"].toArray();
+          for (auto item:modes) {
+            auto m=item.toObject();
+            if(id(m)==modeId(output)) current=m["refreshRate"].toDouble();
+          }
+          for(auto item:modes) {
+            auto m=item.toObject();
+            double hz=m["refreshRate"].toDouble(), delta=qAbs(hz-current);
+            if (sizeText(m)==sizes->itemText(i) && !id(m).isEmpty() && !id(m).contains('.') && hz>0 && delta<distance) {
+              distance=delta;
+              chosen=id(m);
+            }
+          }
+          change(chosen);
+        });
+        connect(off,&QPushButton::clicked,this,[this]{
+          off->setEnabled(false);
+          command(doctor,{"--dpms","off"},[this](bool ok,QByteArray){
+            off->setEnabled(true);
+            if (!ok) owner->showMessage("关闭显示器失败。",true);
+          });
+        });
+      }
+      void refresh() {
+        auto* out=owner->screen();
+        if (!out) return;
+        auto size=out->size()*out->devicePixelRatio();
+        screen.hint(QString("%1   ·   %2 × %3   ·   %4 Hz   ·   %5%").arg(out->name())
+                      .arg(size.width()).arg(size.height()).arg(qRound(out->refreshRate()))
+                      .arg(qRound(out->devicePixelRatio()*100)));
+        if (owner->test || busy || probing) return;
+        readBrightness();
+        if (doctor.isEmpty() || (last.isValid() && last.elapsed()<10000 && (output.isEmpty() || out->name()==output["name"].toString()))) return;
+        last.start();
+        probing=true;
+        inspect(out->name(),[this](QJsonObject data){
+          probing=false;
+          if (!busy && (data!=output || !sizes->isEnabled() || !rates->isEnabled())) fill(data);
+        });
+        if (QGuiApplication::platformName().startsWith("wayland"))
+          command(doctor,{"--dpms","show"},[this](bool ok,QByteArray data){
+            power.box->setVisible(ok && data.contains("dpms mode for screen"));
+          });
+      }
+    };
+    auto* monitor=new DisplayControls(this,display,screen);
+    render.emplace_back([monitor](const SystemSnapshot&){ monitor->refresh(); });
     hw(display, "屏幕响应时间加速", HardwareSwitch::Overdrive, &HardwareSwitchesState::overdrive);
     hw(other, "触摸板", HardwareSwitch::Touchpad, &HardwareSwitchesState::touchpad);
     hw(other, "Fn 锁定", HardwareSwitch::FnLock, &HardwareSwitchesState::fn_lock);
@@ -705,6 +1123,7 @@ class Window final : public QWidget {
     });
   }
   void keyboard(QVBoxLayout* v) {
+    v = addLampEditor(v, test);
     Card level(v, "亮度");
     level.box->setMinimumHeight(62);
     level.row->insertWidget(0, label("☼"));
@@ -1032,7 +1451,7 @@ class Window final : public QWidget {
   }
 
   void automation(QVBoxLayout* v) {
-    render.emplace_back(addSessionRules(v, settings, test));
+    render.emplace_back(addSessionRules(v, settings, test, menu));
     auto cfg = load_automation_config();
     Card master(v, "自动切换配置", "由系统服务在电源状态发生变化时执行");
     autoEnabled = master.add(new Toggle("自动切换配置"));
@@ -1114,24 +1533,114 @@ class Window final : public QWidget {
     tabs->addStretch();
     categories->button(0)->setChecked(true);
     v = appearance;
+    Card mode(v,"主题","选择浅色、深色或跟随系统。");
+    mode.icon(18);
+    themeChoice = mode.add(new QComboBox);
+    themeChoice->setMinimumWidth(168);
+    themeChoice->addItems({"跟随系统","浅色","深色"});
+    themeChoice->setCurrentIndex(settings.value("themeMode", settings.contains("dark") ? (dark ? 2 : 1) : 0).toInt());
+    connect(themeChoice,&QComboBox::currentIndexChanged,this,[this](int i) {
+      if (!test) settings.setValue("themeMode",i);
+      applyTheme();
+    });
+    connect(QGuiApplication::styleHints(),&QStyleHints::colorSchemeChanged,this,[this] {
+      if (themeChoice->currentIndex()==0) QTimer::singleShot(0,this,&Window::applyTheme);
+    });
+    Card background(v,"背景图片","为应用窗口设置自定义背景。");
+    background.icon(19);
+    auto* open = background.add(new QPushButton("选择图片"));
+    auto* clear = background.add(new QPushButton("清除"));
+    auto* adjustments = new QWidget;
+    v->addWidget(adjustments);
+    auto* options = column(adjustments,10);
+    auto* stretch = Card(options,"缩放方式").add(new QComboBox);
+    stretch->addItems({"填充","适应","拉伸"});
+    stretch->setCurrentIndex(settings.value("stretch",0).toInt());
+    wallpaper->stretch=stretch->currentIndex();
+    connect(stretch,&QComboBox::currentIndexChanged,this,[this](int i) {
+      wallpaper->stretch=i;
+      wallpaper->update();
+      if (!test) settings.setValue("stretch",i);
+    });
+    auto adjust = [this,options](QString label,QString key,int initial,int limit,auto apply) {
+      Card row(options,label);
+      auto* slider=row.add(new QSlider(Qt::Horizontal));
+      slider->setMinimumWidth(145);
+      auto* amount=row.add(ui::label(""));
+      amount->setMinimumWidth(48);
+      slider->setRange(0,limit);
+      slider->setValue(settings.value(key,initial).toInt());
+      auto change=[=](int value) {
+        apply(value);
+        amount->setText(QString::number(value)+(limit==100?"%":" px"));
+      };
+      change(slider->value());
+      connect(slider,&QSlider::valueChanged,this,[this,change,key](int value) {
+        change(value);
+        if (!test) settings.setValue(key,value);
+      });
+    };
+    adjust("背景调暗","dim",65,100,[this](int n){wallpaper->dim=n; wallpaper->update();});
+    adjust("模糊半径","blur",0,50,[this](int n){
+      wallpaper->blur->setBlurRadius(n);
+      wallpaper->blur->setEnabled(n>0);
+    });
+    auto image=[this,background,clear,adjustments](QString file,bool initial) {
+      QPixmap pix;
+      if (!file.isEmpty() && !pix.load(file)) {
+        if (!initial) return showMessage("无法读取图片，请重新选择。",true);
+        background.hint("背景图片不可用，请重新选择。");
+      } else background.hint(file.isEmpty() ? "为应用窗口设置自定义背景。" : QFileInfo(file).fileName());
+      wallpaper->image=pix;
+      wallpaper->setVisible(!pix.isNull());
+      wallpaper->update();
+      adjustments->setVisible(!pix.isNull());
+      clear->setEnabled(!file.isEmpty());
+      if (!initial) {
+        if (!test) settings.setValue("wallpaper",file);
+        applyTheme();
+      }
+    };
+    image(settings.value("wallpaper").toString(),true);
+    connect(open,&QPushButton::clicked,this,[this,image] {
+      auto file=QFileDialog::getOpenFileName(this,"选择背景图片",{},"图片 (*.jpg *.jpeg *.png *.bmp *.webp)");
+      if (!file.isEmpty()) image(file,false);
+    });
+    connect(clear,&QPushButton::clicked,this,[image]{image({},false);});
+    Card tint(v,"强调色","设置导航、开关和主要按钮的颜色。");
+    tint.icon(20);
+    auto* paletteMode=tint.add(new QComboBox);
+    paletteMode->addItems({"默认","系统","自定义"});
+    paletteMode->setMinimumWidth(130);
+    paletteMode->setCurrentIndex(settings.value("accentMode",0).toInt());
+    auto* picker=tint.add(new QPushButton("选择颜色"));
+    auto updateColor=[this,picker,paletteMode] {
+      int i=paletteMode->currentIndex();
+      picker->setVisible(i==2);
+      accent=i==1 ? desktopAccent : i==2 ? QColor(settings.value("accentColor","#4cc2ff").toString()) : QColor();
+      if (i==2) picker->setText(accent.name());
+    };
+    updateColor();
+    connect(paletteMode,&QComboBox::currentIndexChanged,this,[this,updateColor](int i){
+      if (!test) settings.setValue("accentMode",i);
+      updateColor();
+      applyTheme();
+    });
+    connect(picker,&QPushButton::clicked,this,[this,picker] {
+      auto chosen=QColorDialog::getColor(accent,this,"选择强调色");
+      if (!chosen.isValid()) return;
+      accent=chosen;
+      picker->setText(accent.name());
+      if (!test) settings.setValue("accentColor",accent.name());
+      applyTheme();
+    });
     auto* showSensors = Card(v, "在主页显示传感器").add(new Toggle("显示传感器"));
     showSensors->setChecked(!sensors->isHidden());
     connect(showSensors, &Toggle::clicked, this, [this](bool on) {
       sensors->setVisible(on);
       if (!test) settings.setValue("sensors", on);
     });
-    themeToggle = Card(v, "深色主题").add(new Toggle("深色主题"));
-    themeToggle->setChecked(dark);
-    connect(themeToggle, &Toggle::clicked, this, [this](bool on) {
-      dark = on;
-      applyTheme();
-      if (!test) settings.setValue("dark", dark);
-    });
     v = app;
-    auto* minimize =
-        Card(v, "关闭时最小化到系统托盘", "仅在桌面托盘可用时生效").add(new Toggle("最小化到托盘"));
-    minimize->setChecked(settings.value("tray", true).toBool());
-    connect(minimize, &Toggle::clicked, this, [this](bool value) { settings.setValue("tray", value); });
     auto* login = Card(v, "登录时启动", "使用 KDE 会话的自动启动目录").add(new Toggle("登录时启动"));
     auto path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) +
                 "/autostart/lenovo-legion-toolkit.desktop";
@@ -1152,17 +1661,19 @@ class Window final : public QWidget {
         showMessage("无法更新自动启动文件", true);
       }
     });
-    auto setting = [this,v](QString title, QString hint, QString key, int icon, auto apply) {
+    auto setting = [this,v](QString title, QString hint, QString key, int icon, auto apply, bool initial=false) {
       Card card(v,title,hint);
       card.icon(icon);
       auto* toggle = card.add(new Toggle(title));
-      toggle->setChecked(settings.value(key,false).toBool());
+      toggle->setChecked(settings.value(key,initial).toBool());
       if (toggle->isChecked() && !test) apply(true);
       connect(toggle,&Toggle::clicked,this,[this,key,apply](bool on) {
         if (!test) settings.setValue(key,on);
         apply(on);
       });
     };
+    setting("最小化到托盘","最小化时隐藏窗口，点击托盘图标还原。","minimizeTray",12,[](bool){});
+    setting("关闭时最小化","关闭窗口后继续在系统托盘运行。","tray",11,[](bool){},true);
     setting("锁定窗口大小","阻止调整窗口大小。","lockSize",13,[this](bool on) {
       if (on) setFixedSize(size());
       else {
@@ -1175,6 +1686,13 @@ class Window final : public QWidget {
       setWindowFlag(Qt::WindowStaysOnTopHint,on);
       if (visible) show();
     });
+    setting("紧凑模式","缩小卡片间距和控件高度。","compact",16,[this](bool on) {
+      compact=on;
+      if (isVisible()) applyTheme();
+    });
+    setting("记住窗口位置和大小","Wayland 下窗口位置由桌面环境决定。","remember",11,[this](bool on) {
+      if (!test && !on) settings.remove("windowGeometry");
+    });
     auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
     rate->setSuffix(" s");
     poll.setInterval(rate->value() * 1000);
@@ -1185,7 +1703,7 @@ class Window final : public QWidget {
   }
 
   void runTest() {
-    bool ok = ::automation::checkTriggers() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
+    bool ok = lampEditorSelfTest() && ::automation::checkTriggers() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
               parse_automation_ini(serialize_automation_ini(load_automation_config())).has_value();
     for (int i = 0; i < pages->count(); i++) {
       nav->button(i)->click();
@@ -1206,10 +1724,13 @@ class Window final : public QWidget {
     nav->button(7)->click();
     for (auto* b : pages->currentWidget()->findChildren<QPushButton*>())
       if (b->text() == "外观") b->click();
-    ok &= themeToggle->isVisible();
-    themeToggle->click();
-    ok &= dark == themeToggle->isChecked();
-    themeToggle->click();
+    ok &= themeChoice->isVisible();
+    const int savedTheme = themeChoice->currentIndex();
+    themeChoice->setCurrentIndex(1);
+    ok &= !dark;
+    themeChoice->setCurrentIndex(2);
+    ok &= dark;
+    themeChoice->setCurrentIndex(savedTheme);
     nav->button(0)->click();
     if (!qEnvironmentVariableIsEmpty("LLT_SCREENSHOT")) resize(1480, 870);
     QTimer::singleShot(100, this, [this, ok] {
@@ -1239,12 +1760,16 @@ class Window final : public QWidget {
     setWindowTitle("Lenovo Legion Toolkit");
     setMinimumSize(650, 600);
     resize(QSize(1480, 870).boundedTo(screen()->availableGeometry().size() - QSize(32, 64)));
+    if (!test && settings.value("remember",false).toBool())
+      restoreGeometry(settings.value("windowGeometry").toByteArray());
+    connect(qApp,&QCoreApplication::aboutToQuit,this,&Window::rememberGeometry);
     auto* root = new QHBoxLayout(this);
     root->setContentsMargins(14, 12, 14, 14);
     root->setSpacing(14);
     auto* rail = column(nullptr, 4);
     root->addLayout(rail);
     auto* panel = new QFrame;
+    wallpaper = new Wallpaper(panel);
     panel->setObjectName("panel");
     root->addWidget(panel, 1);
     auto* body = column(panel, 8);

@@ -1,0 +1,3 @@
+# Match USB device and interface on separate ancestors.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="c193", ENV{.LLT_LAMP}="1"
+ENV{.LLT_LAMP}=="1", ATTRS{bInterfaceNumber}=="01", TAG+="uaccess"

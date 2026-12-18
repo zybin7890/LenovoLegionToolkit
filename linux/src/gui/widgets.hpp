@@ -8,6 +8,8 @@
 #include <QToolButton>
 #include <QFrame>
 #include <QPixmap>
+#include <QGraphicsBlurEffect>
+#include <QEvent>
 #include <QPainterPath>
 #include <QComboBox>
 
@@ -124,6 +126,21 @@ inline QIcon symbol(int index, QColor color) {
       p.drawLine(13,2,5,13); p.drawLine(5,13,11,13); p.drawLine(11,13,10,22);
       p.drawLine(10,22,19,10); p.drawLine(19,10,13,10); p.drawLine(13,10,13,2);
       break;
+    case 18:
+      p.drawEllipse(2,2,20,20);
+      p.setBrush(color);
+      p.drawPie(2,2,20,20,90*16,180*16);
+      break;
+    case 19:
+      p.drawRoundedRect(2,3,20,18,3,3); p.drawEllipse(6,7,3,3);
+      p.drawPolyline(QPolygon() << QPoint(3,18) << QPoint(9,13) << QPoint(12,16) << QPoint(17,10) << QPoint(22,15));
+      break;
+    case 20:
+      p.drawEllipse(2,2,20,20);
+      for (auto point : {QPoint(7,10),QPoint(11,6),QPoint(16,8),QPoint(17,14)})
+        p.drawEllipse(point,1,1);
+      p.drawEllipse(8,14,4,4);
+      break;
     default:
       p.drawEllipse(3, 3, 18, 18);
       p.drawPoint(12, 8);
@@ -239,11 +256,39 @@ struct Card {
   }
 };
 
-inline void theme(bool dark) {
+class Wallpaper final : public QWidget {
+ public:
+  QPixmap image;
+  int dim = 65, stretch = 0;
+  QGraphicsBlurEffect* blur = new QGraphicsBlurEffect(this);
+  explicit Wallpaper(QWidget* parent) : QWidget(parent) {
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+    setGraphicsEffect(blur);
+    parent->installEventFilter(this);
+  }
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (event->type() == QEvent::Resize) setGeometry(parentWidget()->rect());
+    return QWidget::eventFilter(watched,event);
+  }
+  void paintEvent(QPaintEvent*) override {
+    if (image.isNull()) return;
+    QPainter p(this);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    QSize target = image.size().scaled(size(), stretch == 0 ? Qt::KeepAspectRatioByExpanding :
+                                              stretch == 1 ? Qt::KeepAspectRatio : Qt::IgnoreAspectRatio);
+    QRect dest(QPoint(),target);
+    dest.moveCenter(rect().center());
+    p.setOpacity(1.0-dim/100.0);
+    p.drawPixmap(dest,image);
+  }
+};
+
+inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool compact = false) {
   QPalette pal;
   QColor text = dark ? "#f4f4f4" : "#202020", bg = dark ? "#202020" : "#f3f3f3";
   QColor panel = dark ? "#2b2b2b" : "#fafafa", card = dark ? "#383838" : "#ffffff";
-  QColor accent = dark ? "#4cc2ff" : "#0067c0", contrast = dark ? "#161616" : "#ffffff";
+  if (!accent.isValid()) accent = dark ? "#4cc2ff" : "#0067c0";
+  QColor contrast = qGray(accent.rgb()) > 135 ? "#161616" : "#ffffff";
   pal.setColor(QPalette::Window, bg);
   pal.setColor(QPalette::WindowText, text);
   pal.setColor(QPalette::Text, text);
@@ -255,7 +300,7 @@ inline void theme(bool dark) {
   pal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#929292"));
   pal.setColor(QPalette::Disabled, QPalette::Text, QColor("#929292"));
   qApp->setPalette(pal);
-  qApp->setStyleSheet(QString(R"(
+  auto css = QString(R"(
     QWidget {font-size:14px;}
     QFrame#panel, QWidget#page {background:%1; border-radius:6px;}
     QScrollArea {border:0; background:%1;}
@@ -284,6 +329,15 @@ inline void theme(bool dark) {
     QProgressBar::chunk {background:%5; border-radius:3px;}
   )")
                           .arg(panel.name(), card.name(), dark ? "#414141" : "#e2e2e2",
-                               dark ? "#dedede" : "#616161", accent.name(), contrast.name(), dark ? "#454545" : "#f8f8f8"));
+                               dark ? "#dedede" : "#616161", accent.name(), contrast.name(), dark ? "#454545" : "#f8f8f8");
+  if (wallpaper) {
+    css += "QWidget#page,QScrollArea#pageScroll,QWidget#pageViewport{background:transparent;}";
+    css += dark ? "QFrame#card{background:rgba(56,56,56,214);}" :
+                  "QFrame#card{background:rgba(255,255,255,220);}";
+  }
+  if (compact)
+    css += "QLabel#group{font-size:20px;padding:8px 0 6px;} QLabel#cardTitle{font-size:14px;}"
+           "QLabel#sub{font-size:12px;} QPushButton,QComboBox,QSpinBox,QLineEdit{min-height:22px;padding:2px 8px;}";
+  qApp->setStyleSheet(css);
 }
 }  // namespace ui

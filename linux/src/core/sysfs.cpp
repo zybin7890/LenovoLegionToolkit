@@ -405,6 +405,8 @@ std::optional<fs::path> SysfsBackend::find_legion_hwmon_dir() const {
   const fs::path hwmon_dir = sysfs_root_ / "class/hwmon";
   std::optional<fs::path> wmi_fallback;
   for (const auto& entry : sorted_entries(hwmon_dir)) {
+    const auto runtime = read_sysfs_file(entry / "device/power/runtime_status");
+    if (runtime && (*runtime == "suspended" || *runtime == "suspending" || *runtime == "resuming")) continue;
     const auto name = read_sysfs_file(entry / "name");
     if (!name) {
       continue;
@@ -1167,6 +1169,8 @@ FanTelemetry SysfsBackend::read_thermals() const {
   FanTelemetry out;
   const fs::path hwmon_dir = sysfs_root_ / "class/hwmon";
   for (const auto& entry : sorted_entries(hwmon_dir)) {
+    const auto runtime = read_sysfs_file(entry / "device/power/runtime_status");
+    if (runtime && (*runtime == "suspended" || *runtime == "suspending" || *runtime == "resuming")) continue;
     const std::string name = read_sysfs_file(entry / "name").value_or(entry.filename().string());
 
     for (int idx = 1; idx <= 16; ++idx) {

@@ -37,6 +37,7 @@ install -m 0644 "${SRC_DIR}/packaging/systemd/lenovo-legion-toolkit.service" \
   "${STAGE_DIR}/usr/lib/systemd/system/lenovo-legion-toolkit.service"
 install -m 0644 "${SRC_DIR}/packaging/polkit/com.lenovo.legion-toolkit.policy" \
   "${STAGE_DIR}/usr/share/polkit-1/actions/com.lenovo.legion-toolkit.policy"
+install -D -m 0644 "${SRC_DIR}/packaging/udev/70-lenovo-legion-lamp.rules" "${STAGE_DIR}/usr/lib/udev/rules.d/70-lenovo-legion-lamp.rules"
 install -m 0644 "${SRC_DIR}/packaging/udev/99-lenovo-legion-toolkit.rules" \
   "${STAGE_DIR}/etc/udev/rules.d/99-lenovo-legion-toolkit.rules"
 install -m 0644 "${SRC_DIR}/packaging/config/config.ini" \
@@ -82,7 +83,7 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 2.1.1-1
+Version: 2.2.0-1
 Section: utils
 Priority: optional
 Architecture: amd64

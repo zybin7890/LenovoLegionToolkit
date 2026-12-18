@@ -52,6 +52,12 @@ int main() {
   LLT_CHECK(snap.thermals.supports_custom_curve);
   LLT_CHECK(snap.thermals.fan1_curve.size() == 3);
 
+  const auto power = env.sysfs / "class/hwmon/hwmon1/device/power/runtime_status";
+  llt_test::write_text(power, "suspended\n");
+  LLT_CHECK(backend.read_thermals().temps.size() == 2);
+  llt_test::write_text(power, "active\n");
+  LLT_CHECK(backend.read_thermals().temps.size() == 3);
+
   // 2. Mutations & readback
   LLT_CHECK(backend.set_power_mode(llt::PowerMode::Performance).has_value());
   LLT_CHECK(backend.read_power_mode().first == llt::PowerMode::Performance);
