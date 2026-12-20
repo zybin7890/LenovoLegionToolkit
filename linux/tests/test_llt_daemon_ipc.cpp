@@ -516,6 +516,97 @@ int main() {
     ::waitpid(d2_pid, &status, 0);
   }
 
+  // P0 hardening tests (2.5.1):
+  // 1) Self virtual uinput device (`event_llt_self`) is skipped by evdev scan.
+  // 2) Hot-unplug / EOF balances held Smart Fn modifier & restores Fn Lock.
+  // 3) Lock-screen state (`LLT_LOCK_STATE_FILE`) refuses start & aborts active recording.
+  {
+    const fs::path p0_input = env.root / "p0_input";
+    const fs::path p0_uinput = env.root / "p0_uinput.bin";
+    const fs::path p0_lock = env.root / "session.lock";
+    fs::create_directories(p0_input);
+    llt_test::write_text(p0_uinput, "");
+    llt_test::write_text(p0_lock, "0\n");
+    llt_test::write_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock", "1\n");
+
+    const fs::path self_fifo = p0_input / "event_llt_self";
+    const fs::path real_fifo = p0_input / "event0";
+    LLT_CHECK(::mkfifo(self_fifo.c_str(), 0600) == 0);
+    LLT_CHECK(::mkfifo(real_fifo.c_str(), 0600) == 0);
+
+    const fs::path p0_sock = env.root / "llt_p0.sock";
+    const pid_t p0_pid = ::fork();
+    LLT_CHECK(p0_pid >= 0);
+    if (p0_pid == 0) {
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::setenv("LLT_SOCKET_PATH", p0_sock.c_str(), 1);
+      ::setenv("LLT_INPUT_DIR", p0_input.c_str(), 1);
+      ::setenv("LLT_UINPUT_PATH", p0_uinput.c_str(), 1);
+      ::setenv("LLT_LOCK_STATE_FILE", p0_lock.c_str(), 1);
+      ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--no-automation", "--socket", p0_sock.c_str(), nullptr);
+      ::_exit(127);
+    }
+
+    const llt::IpcClient cp0(p0_sock);
+    bool p0_ready = false;
+    for (int i = 0; i < 40; ++i) {
+      if (cp0.is_daemon_reachable()) {
+        p0_ready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(p0_ready);
+
+    // 1) Self virtual device skipped: only 1 device (event0) should be counted, not 2.
+    const auto p0_stat = cp0.send_raw("MACRO_STATUS");
+    LLT_CHECK(p0_stat && p0_stat->find("\"evdev_devices\":1") != std::string::npos);
+
+    // 2) Active recording aborted immediately when lock screen engages.
+    LLT_CHECK(cp0.send_raw("MACRO_RECORD_START kbd")->find("\"recording\":true") != std::string::npos);
+    llt_test::write_text(p0_lock, "1\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const auto p0_poll = cp0.send_raw("MACRO_RECORD_POLL");
+    LLT_CHECK(p0_poll && p0_poll->find("\"recording\":false") != std::string::npos);
+    LLT_CHECK(p0_poll->find("session locked") != std::string::npos);
+    // Starting recording while locked must be rejected.
+    const auto p0_refused = cp0.send_raw("MACRO_RECORD_START kbd");
+    LLT_CHECK(p0_refused && p0_refused->find("\"ok\":false") != std::string::npos);
+    LLT_CHECK(p0_refused->find("locked") != std::string::npos);
+    llt_test::write_text(p0_lock, "0\n");
+
+    // 3) Smart Fn hot-unplug / EOF while Alt is held must restore Fn Lock automatically.
+    LLT_CHECK(cp0.send_raw("SET_SMART_FN 1")->find("\"evdev_available\":true") != std::string::npos);
+    const int wfd = ::open(real_fifo.c_str(), O_WRONLY | O_NONBLOCK);
+    LLT_CHECK(wfd >= 0);
+    append_input_event(wfd, EV_KEY, KEY_LEFTALT, 1);
+    append_input_event(wfd, EV_SYN, SYN_REPORT, 0);
+    bool p0_unlocked = false;
+    for (int i = 0; i < 20; ++i) {
+      if (llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "0") {
+        p0_unlocked = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    LLT_CHECK(p0_unlocked);
+    // Simulate sudden disconnect without releasing Alt (close writer -> POLLHUP/EOF).
+    ::close(wfd);
+    bool p0_restored = false;
+    for (int i = 0; i < 20; ++i) {
+      if (llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "1") {
+        p0_restored = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    LLT_CHECK(p0_restored);
+
+    ::kill(p0_pid, SIGTERM);
+    ::waitpid(p0_pid, &status, 0);
+  }
+
   // Missing evdev/uinput nodes must report unavailable cleanly without crashing.
   {
     const fs::path d3_sock = env.root / "llt_no_evdev.sock";

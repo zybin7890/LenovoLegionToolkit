@@ -12,6 +12,14 @@
 #include <QEvent>
 #include <QPainterPath>
 #include <QComboBox>
+#include <QDir>
+#include <QFile>
+#include <QProxyStyle>
+#include <QStyleOptionComplex>
+#include <QStyleOptionComboBox>
+#include <QStyleOptionSpinBox>
+#include <QSlider>
+#include <QSpinBox>
 
 namespace ui {
 inline QString str(const std::string& s) { return QString::fromStdString(s); }
@@ -31,13 +39,13 @@ inline QIcon symbol(int index, QColor color) {
   p.setRenderHint(QPainter::Antialiasing);
   p.setPen(QPen(color, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
   switch (index) {
-    case 0: {
+    case 0: {  // Home outline
       QPainterPath home;
-      home.moveTo(2,11); home.lineTo(12,2); home.lineTo(22,11);
-      home.lineTo(21,11); home.lineTo(21,21); home.lineTo(15,21);
-      home.lineTo(15,14); home.lineTo(9,14); home.lineTo(9,21);
-      home.lineTo(3,21); home.lineTo(3,11); home.closeSubpath();
-      p.fillPath(home,color);
+      home.moveTo(3, 11); home.lineTo(12, 3); home.lineTo(21, 11);
+      home.moveTo(5, 9.5); home.lineTo(5, 20); home.lineTo(9.5, 20);
+      home.lineTo(9.5, 14); home.lineTo(14.5, 14); home.lineTo(14.5, 20);
+      home.lineTo(19, 20); home.lineTo(19, 9.5);
+      p.drawPath(home);
       break;
     }
     case 1:
@@ -179,6 +187,91 @@ inline QIcon symbol(int index, QColor color) {
     case 26:  // play triangle (quick action)
       p.drawPolygon(QPolygon() << QPoint(7, 4) << QPoint(19, 12) << QPoint(7, 20));
       break;
+    case 27: {  // crescent moon (overnight battery charging)
+      QPainterPath moon;
+      moon.arcMoveTo(3, 3, 18, 18, 45);
+      moon.arcTo(3, 3, 18, 18, 45, 250);
+      moon.arcTo(8, 2, 14, 14, 240, -180);
+      moon.closeSubpath();
+      p.drawPath(moon);
+      break;
+    }
+    case 28:  // battery-plug (battery mode)
+      p.drawRoundedRect(2, 6, 15, 12, 2, 2);
+      p.drawLine(17, 10, 17, 14);
+      p.drawLine(19, 9, 22, 9);
+      p.drawLine(19, 15, 22, 15);
+      p.drawLine(6, 12, 12, 12);
+      p.drawLine(9, 9, 9, 15);
+      break;
+    case 29: {  // leaf (hybrid / eco GPU working mode)
+      QPainterPath leaf;
+      leaf.moveTo(5, 19);
+      leaf.quadTo(4, 7, 19, 5);
+      leaf.quadTo(17, 19, 5, 19);
+      leaf.closeSubpath();
+      p.drawPath(leaf);
+      p.drawLine(5, 19, 14, 10);
+      break;
+    }
+    case 30:  // GPU card chip (discrete GPU)
+      p.drawRoundedRect(3, 6, 18, 12, 2, 2);
+      p.drawEllipse(6, 9, 6, 6);
+      p.drawLine(14.5, 9.5, 18.5, 9.5);
+      p.drawLine(14.5, 12, 18.5, 12);
+      p.drawLine(14.5, 14.5, 18.5, 14.5);
+      p.drawLine(6, 18, 6, 20.5);
+      p.drawLine(10, 18, 10, 20.5);
+      break;
+    case 31:  // chip + lightning (GPU overclock)
+      p.drawRoundedRect(4, 4, 16, 16, 3, 3);
+      p.drawPolyline(QPolygon() << QPoint(13, 7) << QPoint(9.5, 12.5) << QPoint(12.5, 12.5)
+                                << QPoint(11, 17) << QPoint(14.5, 11.5) << QPoint(11.5, 11.5) << QPoint(13, 7));
+      p.drawLine(8, 2, 8, 4); p.drawLine(16, 2, 16, 4);
+      p.drawLine(8, 20, 8, 22); p.drawLine(16, 20, 16, 22);
+      break;
+    case 32:  // eye (sensors visibility)
+      p.drawArc(2, 6, 20, 12, 0, 180 * 16);
+      p.drawArc(2, 6, 20, 12, 180 * 16, 180 * 16);
+      p.drawEllipse(9.5, 9.5, 5, 5);
+      break;
+    case 33:  // app grid (app behavior)
+      p.drawRoundedRect(3, 3, 7, 7, 1.5, 1.5);
+      p.drawRoundedRect(14, 3, 7, 7, 1.5, 1.5);
+      p.drawRoundedRect(3, 14, 7, 7, 1.5, 1.5);
+      p.drawRoundedRect(14, 14, 7, 7, 1.5, 1.5);
+      break;
+    case 34:  // shield (software control)
+      p.drawPolyline(QPolygon() << QPoint(12, 3) << QPoint(20, 6) << QPoint(20, 12)
+                                << QPoint(12, 21) << QPoint(4, 12) << QPoint(4, 6) << QPoint(12, 3));
+      p.drawPolyline(QPolygon() << QPoint(8.5, 12) << QPoint(11, 14.5) << QPoint(15.5, 9.5));
+      break;
+    case 35:  // plug (integrations)
+      p.drawLine(9, 3, 9, 8); p.drawLine(15, 3, 15, 8);
+      p.drawRoundedRect(6, 8, 12, 6, 3, 3);
+      p.drawLine(12, 14, 12, 21);
+      break;
+    case 36:  // rounded sparkle / backdrop effect
+      p.drawRoundedRect(3, 4, 18, 16, 3, 3);
+      p.drawLine(8, 12, 16, 12);
+      p.drawLine(12, 8, 12, 16);
+      break;
+    case 37:  // repeat arrows (macro)
+      p.drawArc(4, 5, 16, 14, 20 * 16, 140 * 16);
+      p.drawArc(4, 5, 16, 14, 200 * 16, 140 * 16);
+      p.drawPolyline(QPolygon() << QPoint(17, 5) << QPoint(20, 8) << QPoint(16, 9.5));
+      p.drawPolyline(QPolygon() << QPoint(7, 19) << QPoint(4, 16) << QPoint(8, 14.5));
+      break;
+    case 38:  // clock (ignore delays)
+      p.drawEllipse(3, 3, 18, 18);
+      p.drawLine(12, 7, 12, 12);
+      p.drawLine(12, 12, 16, 14.5);
+      break;
+    case 39:  // interrupt arrow-bar (macro)
+      p.drawLine(4, 12, 15, 12);
+      p.drawPolyline(QPolygon() << QPoint(11, 8) << QPoint(15, 12) << QPoint(11, 16));
+      p.drawLine(19, 6, 19, 18);
+      break;
     default:
       p.drawEllipse(3, 3, 18, 18);
       p.drawPoint(12, 8);
@@ -191,7 +284,7 @@ inline QIcon symbol(int index, QColor color) {
 class Glyph final : public QWidget {
   int index;
  public:
-  explicit Glyph(int id) : index(id) { setFixedSize(26,26); }
+  explicit Glyph(int id) : index(id) { setFixedSize(24,24); }
   void paintEvent(QPaintEvent*) override {
     QPainter painter(this);
     symbol(index,palette().color(QPalette::WindowText)).paint(&painter,rect());
@@ -209,30 +302,30 @@ class RailButton final : public QToolButton {
     const bool hover = underMouse() || hasFocus();
     const QColor accent = palette().color(QPalette::Highlight);
     const QColor fg = palette().color(QPalette::WindowText);
-    const QColor tint = active ? accent : fg;
-    const QRectF pill = QRectF(rect()).adjusted(3, 2, -3, -2);
+    const bool isDark = fg.lightness() > 128;
+    const QRectF pill = QRectF(rect()).adjusted(4, 2, -4, -2);
     p.setPen(Qt::NoPen);
     if (active || hover) {
-      QColor bg = palette().color(QPalette::Button);
-      bg.setAlpha(active ? 235 : 150);
+      QColor bg = isDark ? QColor(255, 255, 255, active ? 22 : 14)
+                         : QColor(0, 0, 0, active ? 18 : 10);
       p.setBrush(bg);
       p.drawRoundedRect(pill, 6, 6);
     }
     if (active) {
       p.setBrush(accent);
-      const qreal barH = qMin<qreal>(26.0, pill.height() * 0.48);
+      const qreal barH = qMin<qreal>(22.0, pill.height() * 0.40);
       p.drawRoundedRect(QRectF(pill.left() + 1, pill.center().y() - barH / 2.0, 3.5, barH), 2, 2);
     }
-    const bool caption = index && height() >= 54;
-    const int y = height() / 2 - (caption ? 22 : 12);
+    const bool caption = height() >= 52;
+    const int y = height() / 2 - (caption ? 20 : 12);
     symbol(index, active ? accent : fg).paint(&p, QRect(width() / 2 - 12, y, 24, 24));
     if (caption) {
       auto f = p.font();
       f.setPointSize(9);
       f.setWeight(active ? QFont::DemiBold : QFont::Normal);
       p.setFont(f);
-      p.setPen(active ? tint : fg);
-      p.drawText(QRect(2, y + 27, width() - 4, 18), Qt::AlignCenter, text());
+      p.setPen(active ? accent : fg);
+      p.drawText(QRect(2, y + 26, width() - 4, 17), Qt::AlignCenter, text());
     }
   }
 };
@@ -292,7 +385,7 @@ struct Card {
   }
   void icon(int id) const {
     row->insertWidget(0, new Glyph(id));
-    row->insertSpacing(1, 1);
+    row->insertSpacing(1, 6);
   }
   void hint(const QString& value) const {
     note->setText(value);
@@ -333,6 +426,92 @@ class Wallpaper final : public QWidget {
   }
 };
 
+// Antialiased vector chevron for QComboBox so Qt never renders a solid box arrow.
+class ChevronStyle final : public QProxyStyle {
+ public:
+  using QProxyStyle::QProxyStyle;
+  void drawComplexControl(ComplexControl cc, const QStyleOptionComplex* opt, QPainter* p,
+                          const QWidget* w) const override {
+    if (cc == CC_ComboBox) {
+      if (const auto* cb = qstyleoption_cast<const QStyleOptionComboBox*>(opt)) {
+        QStyleOptionComboBox copy = *cb;
+        QProxyStyle::drawComplexControl(cc, &copy, p, w);
+        const QRect arrowRect = subControlRect(CC_ComboBox, &copy, SC_ComboBoxArrow, w);
+        if (!arrowRect.isEmpty()) {
+          QStyleOption arrowOpt;
+          arrowOpt.initFrom(w);
+          arrowOpt.rect = arrowRect.adjusted(0, 0, -4, 0);
+          arrowOpt.state = cb->state;
+          drawPrimitive(PE_IndicatorArrowDown, &arrowOpt, p, w);
+        }
+        return;
+      }
+    }
+    QProxyStyle::drawComplexControl(cc, opt, p, w);
+  }
+  void drawPrimitive(PrimitiveElement elem, const QStyleOption* opt, QPainter* p,
+                     const QWidget* w) const override {
+    if (elem == PE_IndicatorArrowDown || elem == PE_IndicatorArrowUp) {
+      if (w && qobject_cast<const QComboBox*>(w)) {
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing, true);
+        QColor col = opt->palette.color(QPalette::WindowText);
+        if (!(opt->state & State_Enabled)) col.setAlpha(95);
+        p->setPen(QPen(col, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p->setBrush(Qt::NoBrush);
+        const QPointF c = QRectF(opt->rect).center();
+        const qreal dx = 4.2, dy = elem == PE_IndicatorArrowDown ? 2.2 : -2.2;
+        QPainterPath path;
+        path.moveTo(c.x() - dx, c.y() - dy);
+        path.lineTo(c.x(), c.y() + dy);
+        path.lineTo(c.x() + dx, c.y() - dy);
+        p->drawPath(path);
+        p->restore();
+        return;
+      }
+      if (qobject_cast<const QToolButton*>(w)) {
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing, true);
+        QColor col = opt->palette.color(QPalette::WindowText);
+        if (!(opt->state & State_Enabled)) col.setAlpha(95);
+        p->setPen(QPen(col, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QPointF c = QRectF(opt->rect).center();
+        const qreal dx = 4.0, dy = elem == PE_IndicatorArrowDown ? 2.2 : -2.2;
+        QPainterPath path;
+        path.moveTo(c.x() - dx, c.y() - dy);
+        path.lineTo(c.x(), c.y() + dy);
+        path.lineTo(c.x() + dx, c.y() - dy);
+        p->drawPath(path);
+        p->restore();
+        return;
+      }
+    }
+    QProxyStyle::drawPrimitive(elem, opt, p, w);
+  }
+};
+
+inline QString chevronAsset(bool dark, bool disabled = false) {
+  const QColor stroke(disabled ? (dark ? "#6f6f6f" : "#9c9c9c")
+                               : (dark ? "#d8d8d8" : "#404040"));
+  const QString path = QDir::tempPath() + QString("/llt-chevron-%1%2.png")
+                                              .arg(dark ? "dark" : "light", disabled ? "-off" : "");
+  if (!QFile::exists(path)) {
+    QImage img(36, 36, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(stroke, 4.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath chevron;
+    chevron.moveTo(7.5, 13.0);
+    chevron.lineTo(18.0, 23.5);
+    chevron.lineTo(28.5, 13.0);
+    p.drawPath(chevron);
+    p.end();
+    img.save(path, "PNG");
+  }
+  return QDir::fromNativeSeparators(path);
+}
+
 inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool compact = false) {
   QPalette pal;
   QColor text = dark ? "#f4f4f4" : "#202020", bg = dark ? "#202020" : "#f3f3f3";
@@ -364,19 +543,23 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
     QToolButton:hover {background:%2;}
     QToolButton:checked {background:%2; color:%5; border-left:4px solid %5; padding-right:4px;}
     QToolButton:focus,QPushButton:focus,QLineEdit:focus {border:1px solid %5;}
+    QFrame#card QComboBox, QFrame#card QPushButton, QFrame#card QSpinBox, QFrame#card QLineEdit {min-height:28px;}
     QPushButton,QComboBox,QSpinBox,QLineEdit {min-height:26px; padding:4px 11px;
       background:%7; border:1px solid %3; border-radius:4px;}
     QPushButton:hover,QComboBox:hover {border-color:%4;}
     QPushButton:pressed {background:%3;}
     QPushButton#primary:enabled {background:%5; color:%6; border-color:%5;}
     QComboBox QAbstractItemView {selection-background-color:%5; selection-color:%6;}
-    QComboBox {padding:6px 28px 6px 12px; font-size:15px;}
-    QComboBox::drop-down {subcontrol-origin:padding; subcontrol-position:center right; width:22px; border:0; background:transparent;}
-    QComboBox::down-arrow {width:0; height:0; border-left:4px solid transparent; border-right:4px solid transparent; border-top:5px solid %4; margin-right:6px;}
-    QComboBox::down-arrow:disabled {border-top-color:#777777;}
-    QScrollBar:vertical {background:transparent; width:8px; margin:0;}
-    QScrollBar::handle:vertical {background:%3; min-height:32px; border-radius:3px;}
-    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+    QComboBox {padding:6px 30px 6px 12px; font-size:15px;}
+    QComboBox::drop-down {subcontrol-origin:padding; subcontrol-position:center right; width:24px; margin-right:4px; border:0; background:transparent;}
+    QComboBox::down-arrow {image:url(%9); width:12px; height:12px;}
+    QComboBox::down-arrow:disabled {image:url(%10); width:12px; height:12px;}
+    QSpinBox::up-button, QSpinBox::down-button {width:0; height:0; border:0; background:transparent;}
+    QSpinBox::up-arrow, QSpinBox::down-arrow {image:none; width:0; height:0;}
+    QScrollBar:vertical {background:transparent; width:6px; margin:2px 0;}
+    QScrollBar::handle:vertical {background:%8; min-height:36px; border-radius:3px;}
+    QScrollBar::handle:vertical:hover {background:%4;}
+    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0; border:0;}
     QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
     QProgressBar {background:%3; border-radius:3px; height:6px;}
     QProgressBar::chunk {background:%5; border-radius:3px;}
@@ -396,7 +579,9 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
     QPushButton#danger:hover:enabled {background:#c64545; color:#ffffff;}
   )")
                           .arg(panel.name(), card.name(), dark ? "#414141" : "#e2e2e2",
-                               dark ? "#dedede" : "#616161", accent.name(), contrast.name(), dark ? "#454545" : "#f8f8f8");
+                               dark ? "#dedede" : "#616161", accent.name(), contrast.name(),
+                               dark ? "#454545" : "#f8f8f8", dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.18)",
+                               chevronAsset(dark, false), chevronAsset(dark, true));
   if (wallpaper) {
     css += "QWidget#page,QScrollArea#pageScroll,QWidget#pageViewport{background:transparent;}";
     css += dark ? "QFrame#card{background:rgba(56,56,56,214);}" :

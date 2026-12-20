@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <linux/input.h>
 #include <linux/uinput.h>
@@ -46,6 +47,10 @@ constexpr int kSmartFnHoldMs = 180;
 constexpr int kSmartFnSettleMs = 150;
 constexpr int kSmartFnTapMaxMs = 300;
 constexpr int kMacroRecordMaxSec = 60;
+constexpr std::uint16_t kUinputVendorId = 0x17ef;
+constexpr std::uint16_t kUinputProductId = 0x61a0;
+constexpr std::string_view kUinputDeviceName = "Lenovo Legion Toolkit Virtual Input";
+constexpr std::string_view kSimulatedSelfTag = "event_llt_self";
 
 std::atomic<bool> g_stop_requested{false};
 
@@ -70,6 +75,65 @@ std::string uinput_device_path() {
     return std::string(v);
   }
   return "/dev/uinput";
+}
+
+bool is_self_virtual_evdev_fd(int fd, std::string_view name, bool simulated_env) {
+  if (simulated_env && name.find(kSimulatedSelfTag) != std::string_view::npos) {
+    return true;
+  }
+  char dev_name[256]{};
+  if (::ioctl(fd, EVIOCGNAME(sizeof(dev_name) - 1), dev_name) >= 0) {
+    if (std::string_view(dev_name) == kUinputDeviceName) {
+      return true;
+    }
+  }
+  struct input_id id{};
+  if (::ioctl(fd, EVIOCGID, &id) == 0) {
+    if (id.bustype == BUS_VIRTUAL) {
+      return true;
+    }
+    if (id.vendor == kUinputVendorId && id.product == kUinputProductId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_session_locked() {
+  if (const char* env_lock = std::getenv("LLT_LOCK_STATE_FILE");
+      env_lock != nullptr && *env_lock != '\0') {
+    std::ifstream ifs(env_lock);
+    if (!ifs.is_open()) return false;
+    std::string state;
+    ifs >> state;
+    return state == "1" || state == "true" || state == "yes" || state == "locked";
+  }
+
+  // Real system check: inspect systemd-logind session state files under /run/systemd/sessions
+  // (LockedHint=yes is avoided if unavailable; also check active session directories).
+  const std::string sessions_dir = "/run/systemd/sessions";
+  DIR* dir = ::opendir(sessions_dir.c_str());
+  if (!dir) return false;
+  bool locked = false;
+  while (dirent* ent = ::readdir(dir)) {
+    const std::string_view name(ent->d_name);
+    if (name.empty() || name[0] == '.' || name.ends_with(".ref")) continue;
+    std::ifstream ifs(sessions_dir + "/" + std::string(name));
+    if (!ifs.is_open()) continue;
+    std::string line;
+    bool active = false;
+    bool session_locked = false;
+    while (std::getline(ifs, line)) {
+      if (line == "STATE=active") active = true;
+      if (line == "LOCKED=yes" || line == "LOCKED=1") session_locked = true;
+    }
+    if (active && session_locked) {
+      locked = true;
+      break;
+    }
+  }
+  ::closedir(dir);
+  return locked;
 }
 
 bool test_bit(const unsigned char* bits, int bit) noexcept {
@@ -129,6 +193,12 @@ EvdevScanResult scan_evdev_devices(int wanted_mask, bool open_fds) {
     }
     const bool is_chr = S_ISCHR(st.st_mode);
     if (!is_chr && !(simulated_env && (S_ISREG(st.st_mode) || S_ISFIFO(st.st_mode)))) {
+      ::close(fd);
+      continue;
+    }
+
+    // P0 anti-loop guard: never capture or watch LLT's own uinput virtual device.
+    if (is_self_virtual_evdev_fd(fd, name, simulated_env)) {
       ::close(fd);
       continue;
     }
@@ -259,11 +329,11 @@ class UinputInjector {
       ::ioctl(fd_, UI_SET_RELBIT, REL_HWHEEL);
 
       uinput_setup setup{};
-      setup.id.bustype = BUS_USB;
-      setup.id.vendor = 0x17ef;
-      setup.id.product = 0x61a0;
+      setup.id.bustype = BUS_VIRTUAL;
+      setup.id.vendor = kUinputVendorId;
+      setup.id.product = kUinputProductId;
       setup.id.version = 1;
-      std::strncpy(setup.name, "Lenovo Legion Toolkit Virtual Input", UINPUT_MAX_NAME_SIZE - 1);
+      std::strncpy(setup.name, kUinputDeviceName.data(), UINPUT_MAX_NAME_SIZE - 1);
       if (::ioctl(fd_, UI_DEV_SETUP, &setup) != 0 || ::ioctl(fd_, UI_DEV_CREATE) != 0) {
         const std::string err = std::strerror(errno);
         ::close(fd_);
@@ -327,6 +397,9 @@ class MacroManager {
   ~MacroManager() { stop_all(); }
 
   std::expected<int, std::string> start_record(int sources) {
+    if (is_session_locked()) {
+      return std::unexpected("session is locked: refusing to record input on lock screen");
+    }
     stop_playback();
     close_record_fds();
     events_.clear();
@@ -334,6 +407,7 @@ class MacroManager {
     pending_dx_ = 0;
     pending_dy_ = 0;
     has_last_event_ = false;
+    aborted_reason_.clear();
     sources_ = sources;
 
     auto scanned = scan_evdev_devices(sources, true);
@@ -348,8 +422,16 @@ class MacroManager {
 
   bool is_recording() const noexcept { return recording_; }
   bool is_playing() const noexcept { return playing_.load(std::memory_order_relaxed); }
+  const std::string& aborted_reason() const noexcept { return aborted_reason_; }
   std::size_t recorded_count() const {
     return events_.size();
+  }
+
+  void enforce_lock_safety() {
+    if (recording_ && is_session_locked()) {
+      aborted_reason_ = "session locked: macro recording aborted for security";
+      finalize_recording();
+    }
   }
 
   void append_pollfds(std::vector<pollfd>& pfds, std::size_t& start_idx) const {
@@ -362,6 +444,8 @@ class MacroManager {
 
   void process_pollfds(const std::vector<pollfd>& pfds, std::size_t start_idx) {
     if (!recording_) return;
+    enforce_lock_safety();
+    if (!recording_) return;
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::seconds>(now - started_at_).count() >=
         kMacroRecordMaxSec) {
@@ -372,23 +456,30 @@ class MacroManager {
     bool any_closed = false;
     for (std::size_t i = 0; i < fds_.size() && start_idx + i < pfds.size(); ++i) {
       const short rev = pfds[start_idx + i].revents;
-      if ((rev & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+      if ((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
+
+      if ((rev & (POLLERR | POLLNVAL)) != 0) {
+        release_fd(fds_[i]);
+        any_closed = true;
+        continue;
+      }
 
       input_event buf[32]{};
       while (recording_) {
         const ssize_t n = ::read(fds_[i].fd, buf, sizeof(buf));
         if (n == 0) {
-          // EOF (e.g. simulated regular file)
-          ::close(fds_[i].fd);
-          fds_[i].fd = -1;
+          release_fd(fds_[i]);
           any_closed = true;
           break;
         }
         if (n < 0) {
           if (errno == EAGAIN || errno == EWOULDBLOCK) break;
           if (errno == EINTR) continue;
-          ::close(fds_[i].fd);
-          fds_[i].fd = -1;
+          // ENODEV / EIO / other hot-unplug error: release safely and drop device.
+          if (errno == ENODEV) {
+            aborted_reason_ = "input device disconnected (ENODEV)";
+          }
+          release_fd(fds_[i]);
           any_closed = true;
           break;
         }
@@ -402,7 +493,7 @@ class MacroManager {
       std::erase_if(fds_, [](const OpenedEvdev& d) { return d.fd < 0; });
     }
     if (recording_ && fds_.empty()) {
-      // Wait for caller to call MACRO_RECORD_STOP so captured events remain readable!
+      // Wait for caller to call MACRO_RECORD_STOP so captured events remain readable.
       flush_pending_motion();
       balance_held_events();
       recording_ = false;
@@ -576,7 +667,19 @@ class MacroManager {
   std::mutex play_mu_;
   std::condition_variable play_cv_;
   std::string play_error_;
+  std::string aborted_reason_;
   std::thread play_thread_;
+
+  static void release_fd(OpenedEvdev& d) {
+    if (d.fd >= 0) {
+      // Always ungrab defensively if any grab was held (harmless no-op when ungrabbed).
+      if (!d.simulated) {
+        (void)::ioctl(d.fd, EVIOCGRAB, 0);
+      }
+      ::close(d.fd);
+      d.fd = -1;
+    }
+  }
 
   int next_delay_ms() {
     const auto now = std::chrono::steady_clock::now();
@@ -623,7 +726,7 @@ class MacroManager {
 
   void close_record_fds() {
     for (auto& d : fds_) {
-      if (d.fd >= 0) ::close(d.fd);
+      release_fd(d);
     }
     fds_.clear();
   }
@@ -727,22 +830,29 @@ class SmartFnTracker {
     bool any_closed = false;
     for (std::size_t i = 0; i < fds_.size() && start_idx + i < pfds.size(); ++i) {
       const short rev = pfds[start_idx + i].revents;
-      if ((rev & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+      if ((rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) continue;
+
+      if ((rev & (POLLERR | POLLNVAL)) != 0) {
+        release_fd(fds_[i]);
+        any_closed = true;
+        continue;
+      }
 
       input_event buf[32]{};
       while (true) {
         const ssize_t n = ::read(fds_[i].fd, buf, sizeof(buf));
         if (n == 0) {
-          ::close(fds_[i].fd);
-          fds_[i].fd = -1;
+          release_fd(fds_[i]);
           any_closed = true;
           break;
         }
         if (n < 0) {
           if (errno == EAGAIN || errno == EWOULDBLOCK) break;
           if (errno == EINTR) continue;
-          ::close(fds_[i].fd);
-          fds_[i].fd = -1;
+          if (errno == ENODEV) {
+            last_error_ = "keyboard evdev disconnected (ENODEV)";
+          }
+          release_fd(fds_[i]);
           any_closed = true;
           break;
         }
@@ -754,6 +864,10 @@ class SmartFnTracker {
     }
     if (any_closed) {
       std::erase_if(fds_, [](const OpenedEvdev& d) { return d.fd < 0; });
+      // Balance held modifiers & restore Fn Lock when all keyboards disconnect (ENODEV/hot-unplug).
+      if (fds_.empty()) {
+        reset_modifier_state(sysfs);
+      }
     }
   }
 
@@ -791,10 +905,7 @@ class SmartFnTracker {
   }
 
   void restore_on_shutdown(const llt::SysfsBackend& sysfs) {
-    if (owned_override_) {
-      (void)sysfs.set_hardware_switch(llt::HardwareSwitch::FnLock, true);
-      owned_override_ = false;
-    }
+    reset_modifier_state(sysfs);
     close_fds();
   }
 
@@ -810,9 +921,31 @@ class SmartFnTracker {
   std::chrono::steady_clock::time_point press_time_{};
   std::chrono::steady_clock::time_point last_ec_write_{std::chrono::steady_clock::now() - std::chrono::seconds(1)};
 
+  static void release_fd(OpenedEvdev& d) {
+    if (d.fd >= 0) {
+      if (!d.simulated) {
+        (void)::ioctl(d.fd, EVIOCGRAB, 0);
+      }
+      ::close(d.fd);
+      d.fd = -1;
+    }
+  }
+
+  void reset_modifier_state(const llt::SysfsBackend& sysfs) {
+    held_mask_ = 0;
+    pending_hold_ = false;
+    alt_tap_candidate_ = false;
+    alt_tap_other_key_ = false;
+    if (owned_override_) {
+      (void)sysfs.set_hardware_switch(llt::HardwareSwitch::FnLock, true);
+      owned_override_ = false;
+      last_ec_write_ = std::chrono::steady_clock::now();
+    }
+  }
+
   void close_fds() {
     for (auto& d : fds_) {
-      if (d.fd >= 0) ::close(d.fd);
+      release_fd(d);
     }
     fds_.clear();
   }
@@ -912,8 +1045,8 @@ std::string build_macro_status_json(const DaemonState& state) {
   return std::format(
       "{{\"ok\":true,\"evdev_available\":{},\"evdev_devices\":{},\"evdev_error\":\"{}\","
       "\"uinput_available\":{},\"uinput_error\":\"{}\","
-      "\"recording\":{},\"playing\":{},\"recorded_count\":{},"
-      "\"smart_fn_mode\":{},\"smart_fn_active\":{}}}",
+      "\"recording\":{},\"playing\":{},\"recorded_count\":{},\"aborted_reason\":\"{}\","
+      "\"session_locked\":{},\"smart_fn_mode\":{},\"smart_fn_active\":{}}}",
       !evdev_probe.devices.empty() ? "true" : "false",
       evdev_probe.devices.size(),
       llt::json_escape(evdev_probe.error),
@@ -922,6 +1055,8 @@ std::string build_macro_status_json(const DaemonState& state) {
       state.macro.is_recording() ? "true" : "false",
       state.macro.is_playing() ? "true" : "false",
       state.macro.recorded_count(),
+      llt::json_escape(state.macro.aborted_reason()),
+      is_session_locked() ? "true" : "false",
       state.smart_fn.mode(),
       state.smart_fn.active() ? "true" : "false");
 }
@@ -1061,10 +1196,14 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
         break;
       }
       case llt::IpcCommandKind::MacroRecordPoll: {
+        state.macro.enforce_lock_safety();
         const auto evs = state.macro.poll_events();
-        response = std::format("{{\"ok\":true,\"recording\":{},\"count\":{},\"events\":{}}}",
-                               state.macro.is_recording() ? "true" : "false",
-                               evs.size(), llt::macro_events_to_json(evs));
+        response = std::format(
+            "{{\"ok\":true,\"recording\":{},\"count\":{},\"aborted_reason\":\"{}\",\"events\":{}}}",
+            state.macro.is_recording() ? "true" : "false",
+            evs.size(),
+            llt::json_escape(state.macro.aborted_reason()),
+            llt::macro_events_to_json(evs));
         break;
       }
       case llt::IpcCommandKind::MacroRecordStop: {
@@ -1298,6 +1437,7 @@ int main(int argc, char* argv[]) {
     }
 
     state.smart_fn.tick(sysfs);
+    state.macro.enforce_lock_safety();
 
     if (automation_allowed && cfg.enabled) {
       const auto now = std::chrono::steady_clock::now();

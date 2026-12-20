@@ -1214,6 +1214,30 @@ class Panel final : public QObject {
     // Load rules: prefer rulesV2, fallback to rules.ini on disk.
     rules = fromVariantList(settings.value("automation/rulesV2").toList());
     if (rules.empty() && !testMode) rules = llt::load_automation_rules();
+    // Pre-seed default reference pipelines matching Official Actions.png on first view
+    if (rules.empty() && !settings.value("automation/seeded", false).toBool()) {
+      AutomationRule ac;
+      ac.id = "seed-ac"; ac.name = "当接通交流电源时"; ac.enabled = true;
+      ac.trigger = AutomationTriggerKind::AcConnected;
+      ac.steps = {{AutomationActionKind::PowerMode, "balanced", "", false, true}};
+      AutomationRule dc;
+      dc.id = "seed-dc"; dc.name = "当断开交流电源时"; dc.enabled = true;
+      dc.trigger = AutomationTriggerKind::AcDisconnected;
+      dc.steps = {{AutomationActionKind::PowerMode, "quiet", "", false, true}};
+      AutomationRule qa1;
+      qa1.id = "seed-qa-quiet"; qa1.name = "切换安静模式"; qa1.enabled = true;
+      qa1.trigger = AutomationTriggerKind::Manual;
+      qa1.steps = {{AutomationActionKind::PowerMode, "quiet", "", false, true}};
+      AutomationRule qa2;
+      qa2.id = "seed-qa-gpu"; qa2.name = "停用独立显卡"; qa2.enabled = true;
+      qa2.trigger = AutomationTriggerKind::Manual;
+      qa2.steps = {{AutomationActionKind::DeactivateGpuKillApps, "", "", false, true}};
+      rules = {ac, dc, qa1, qa2};
+      if (!testMode) {
+        settings.setValue("automation/seeded", true);
+        settings.setValue("automation/rulesV2", toVariantList(rules));
+      }
+    }
     populate();
 
     connect(expBtn, &QPushButton::clicked, this, [this] {
@@ -1479,9 +1503,9 @@ class Window final : public QWidget {
     dark = mode == 2 || (mode == 0 && scheme != Qt::ColorScheme::Light);
     theme(dark,accent,!wallpaper->image.isNull(),compact);
     for (auto* frame : findChildren<QFrame*>("card")) {
-      frame->setMinimumHeight(compact ? 56 : 84);
+      frame->setMinimumHeight(compact ? 52 : 70);
       if (frame->layout()) frame->layout()->setContentsMargins(
-        compact ? QMargins(12,6,12,6) : QMargins(19,15,19,15));
+        compact ? QMargins(12,6,12,6) : QMargins(16,11,16,11));
     }
     for (int i=0;i<pages->count();++i) {
       if (auto* scroll = qobject_cast<QScrollArea*>(pages->widget(i))) {
@@ -1519,7 +1543,7 @@ class Window final : public QWidget {
   }
   void resizeEvent(QResizeEvent* e) override {
     QWidget::resizeEvent(e);
-    for (auto* b : nav->buttons()) b->setFixedHeight(std::clamp((height()-62)/9, 45, 76));
+    for (auto* b : nav->buttons()) b->setFixedHeight(std::clamp((height()-62)/9, 48, 72));
     layoutGroups();
   }
   void rememberGeometry() {
@@ -1569,7 +1593,7 @@ class Window final : public QWidget {
 
   void dashboard(QVBoxLayout* v) {
     tiles->setContentsMargins(0, 0, 0, 0);
-    tiles->setSpacing(12);
+    tiles->setSpacing(10);
     v->addWidget(sensors);
     sensors->setVisible(settings.value("sensors", true).toBool());
     const QStringList headings{"CPU", "GPU", "主板", "内存"};
@@ -1623,12 +1647,7 @@ class Window final : public QWidget {
       return Meter{value,bar};
     };
     auto split = [&](int i, QString title) {
-      auto* line = new QFrame;
-      line->setFrameShape(QFrame::HLine);
-      line->setFixedHeight(1);
-      line->setStyleSheet("background:palette(base);");
-      cols[i]->addSpacing(4);
-      cols[i]->addWidget(line);
+      cols[i]->addSpacing(10);
       cols[i]->addWidget(label(title,"sensorTitle"));
     };
     auto cpu = row(0,"使用率"), freq = row(0,"核心频率");
@@ -1711,13 +1730,13 @@ class Window final : public QWidget {
       for (int i = 0; i < 2; ++i) temperature(disks[i], metrics.disks[i]);
     });
     groups = new QGridLayout;
-    groups->setSpacing(20);
+    groups->setSpacing(14);
     v->addLayout(groups);
     const QStringList titles{"电源", "显卡", "显示", "其他"};
     std::array<QVBoxLayout*, 4> boxes;
     for (int i = 0; i < 4; i++) {
       sections[i] = new QWidget;
-      boxes[i] = column(sections[i], 10);
+      boxes[i] = column(sections[i], 8);
       boxes[i]->addWidget(label(titles[i], "group"));
     }
     layoutGroups();
@@ -1764,7 +1783,7 @@ class Window final : public QWidget {
       }
     });
     Card chargeMode(power, "电池模式", "选择电池的充电方式。");
-    chargeMode.icon(1);
+    chargeMode.icon(28);
     auto* charge = chargeMode.add(new QComboBox);
     charge->setMinimumWidth(154);
     charge->setMinimumHeight(43);
@@ -1798,7 +1817,7 @@ class Window final : public QWidget {
     };
     hw(power, "关机 USB 供电", HardwareSwitch::UsbCharging, &HardwareSwitchesState::usb_charging);
     Card graphics(gpu, "显卡工作模式");
-    graphics.icon(10);
+    graphics.icon(29);
     auto* gpuMode = graphics.add(new QComboBox);
     gpuMode->setMinimumWidth(154);
     gpuMode->setMinimumHeight(43);
@@ -2276,8 +2295,12 @@ class Window final : public QWidget {
     level.row->insertWidget(0, label("☼"));
     level.row->itemAt(0)->widget()->setStyleSheet("font-size:26px;");
     auto* slider = level.add(new QSlider(Qt::Horizontal));
-    slider->setFixedSize(202, 30);
+    slider->setFixedSize(220, 32);
     slider->setTickPosition(QSlider::TicksBelow);
+    slider->setTickInterval(1);
+    slider->setStyleSheet("QSlider::groove:horizontal{height:4px;background:palette(mid);border-radius:2px;}"
+                          "QSlider::sub-page:horizontal{height:4px;background:palette(highlight);border-radius:2px;}"
+                          "QSlider::handle:horizontal{width:16px;height:16px;margin:-6px 0;background:palette(highlight);border:2px solid palette(button);border-radius:8px;}");
     auto* presets = new QMenu(slider);
     slider->setContextMenuPolicy(Qt::CustomContextMenu);
     slider->setToolTip("拖动调整亮度，右键选择预设");
@@ -2545,7 +2568,7 @@ class Window final : public QWidget {
       int dragging = -1;
       std::function<void(const std::vector<FanCurvePoint>&)> onChanged;
       explicit FanCurveCanvas() {
-        setMinimumHeight(140);
+        setMinimumHeight(112);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setMouseTracking(true);
       }
@@ -2725,25 +2748,39 @@ class Window final : public QWidget {
                                            [this](const QString& msg, bool err) { showMessage(msg, err); });
     render.emplace_back([panel](const SystemSnapshot& s) { panel->sample(s); });
 
-    v->addWidget(label("系统服务", "group"));
+    v->addSpacing(8);
+    auto* sysToggle = new QPushButton("▸ 系统服务高级配置（AC / 电池自动切换）");
+    sysToggle->setCheckable(true);
+    sysToggle->setStyleSheet("QPushButton{text-align:left;background:transparent;border:0;font-size:15px;font-weight:600;padding:8px 2px;} QPushButton:hover{color:palette(highlight);}");
+    v->addWidget(sysToggle);
+    auto* sysBox = new QWidget;
+    sysBox->hide();
+    auto* sv = column(sysBox, 8);
+    v->addWidget(sysBox);
+    connect(sysToggle, &QPushButton::toggled, sysBox, [sysBox, sysToggle](bool on) {
+      sysBox->setVisible(on);
+      sysToggle->setText((on ? "▾ " : "▸ ") + QString("系统服务高级配置（AC / 电池自动切换）"));
+    });
     auto cfg = load_automation_config();
-    Card master(v, "自动切换配置", "由系统服务在电源状态发生变化时执行");
+    Card master(sv, "自动切换配置", "由系统服务在电源状态发生变化时执行");
     master.icon(15);
     autoEnabled = master.add(new Toggle("自动切换配置"));
     autoEnabled->setChecked(cfg.enabled);
-    auto* interval = Card(v, "检测间隔").add(spin(250, 60000, cfg.poll_interval_ms));
+    auto* interval = Card(sv, "检测间隔").add(spin(250, 60000, cfg.poll_interval_ms));
+    interval->setButtonSymbols(QAbstractSpinBox::NoButtons);
     interval->setSuffix(" ms");
     interval->setSingleStep(250);
-    auto rule = [v](QString title, const AutomationProfile& a) {
-      v->addWidget(label(title, "group"));
-      auto* mode = Card(v, "性能模式").add(new QComboBox);
+    interval->setMinimumWidth(110);
+    auto rule = [sv](QString title, const AutomationProfile& a) {
+      sv->addWidget(label(title, "group"));
+      auto* mode = Card(sv, "性能模式").add(new QComboBox);
       mode->addItem("保持不变", -1);
       addModes(mode);
       if (a.power_mode) mode->setCurrentIndex(mode->findData(int(*a.power_mode)));
-      auto* light = Card(v, "键盘亮度").add(spin(-1, 255, a.kbd_brightness.value_or(-1)));
+      auto* light = Card(sv, "键盘亮度").add(spin(-1, 255, a.kbd_brightness.value_or(-1)));
       light->setSpecialValueText("保持不变");
-      auto choice = [v](const QString& name, std::optional<bool> b) {
-        auto* combo = Card(v, name).add(new QComboBox);
+      auto choice = [sv](const QString& name, std::optional<bool> b) {
+        auto* combo = Card(sv, name).add(new QComboBox);
         combo->addItems({"保持不变", "关闭", "开启"});
         combo->setCurrentIndex(b ? 1 + int(*b) : 0);
         return combo;
@@ -2762,7 +2799,7 @@ class Window final : public QWidget {
     auto ac = rule("接通电源", cfg.on_ac), dc = rule("使用电池", cfg.on_battery);
     auto* save = new QPushButton("保存并应用");
     save->setObjectName("primary");
-    v->addWidget(save, 0, Qt::AlignRight);
+    sv->addWidget(save, 0, Qt::AlignRight);
     connect(save, &QPushButton::clicked, this, [=, this] {
       AutomationConfig next;
       next.enabled = autoEnabled->isChecked();
@@ -2806,14 +2843,14 @@ class Window final : public QWidget {
       group->setAlignment(Qt::AlignTop);
       return group;
     };
-    auto* app = category("应用行为",0);
-    auto* appearance = category("外观",11);
-    auto* powerPage = category("电源",3);
-    auto* displayPage = category("显示",11);
-    auto* keysPage = category("智能按键",2);
-    auto* softwarePage = category("软件控制",16);
-    auto* updatesPage = category("更新",6);
-    auto* integrationsPage = category("集成",4);
+    auto* app = category("应用行为", 33);
+    auto* appearance = category("外观", 20);
+    auto* powerPage = category("电源", 17);
+    auto* displayPage = category("显示", 11);
+    auto* keysPage = category("智能按键", 2);
+    auto* softwarePage = category("软件控制", 34);
+    auto* updatesPage = category("更新", 6);
+    auto* integrationsPage = category("集成", 35);
     content->setObjectName("settingsPages");
     render.insert(render.begin(),addPowerSettings(homePower,powerPage,settings,test));
     auto* night = homePower->takeAt(homePower->count()-1);
@@ -2924,7 +2961,9 @@ class Window final : public QWidget {
       if (!test) settings.setValue("accentColor",accent.name());
       applyTheme();
     });
-    auto* showSensors = Card(v, "在主页显示传感器").add(new Toggle("显示传感器"));
+    Card sensorsCard(v, "在主页显示传感器", "在仪表盘顶部显示 CPU、GPU、内存与磁盘状态。");
+    sensorsCard.icon(32);
+    auto* showSensors = sensorsCard.add(new Toggle("显示传感器"));
     showSensors->setChecked(!sensors->isHidden());
     connect(showSensors, &Toggle::clicked, this, [this](bool on) {
       sensors->setVisible(on);
@@ -2940,7 +2979,7 @@ class Window final : public QWidget {
       if (!test) settings.setValue("appearance/language", i);
     });
     Card backdropCard(v, "窗口背景效果", "Wayland/X11 下控制主面板半透明效果。");
-    backdropCard.icon(11);
+    backdropCard.icon(36);
     auto* backdropCombo = backdropCard.add(new QComboBox);
     backdropCombo->addItems({"无", "半透明"});
     backdropCombo->setMinimumWidth(150);
@@ -3142,16 +3181,16 @@ class Window final : public QWidget {
       restoreGeometry(settings.value("windowGeometry").toByteArray());
     connect(qApp,&QCoreApplication::aboutToQuit,this,&Window::rememberGeometry);
     auto* root = new QHBoxLayout(this);
-    root->setContentsMargins(14, 12, 14, 14);
-    root->setSpacing(14);
+    root->setContentsMargins(10, 10, 12, 12);
+    root->setSpacing(10);
     auto* rail = column(nullptr, 4);
     root->addLayout(rail);
     auto* panel = new QFrame;
     wallpaper = new Wallpaper(panel);
     panel->setObjectName("panel");
     root->addWidget(panel, 1);
-    auto* body = column(panel, 8);
-    body->setContentsMargins(30, 20, 12, 8);
+    auto* body = column(panel, 6);
+    body->setContentsMargins(26, 16, 10, 8);
     auto* top = new QHBoxLayout;
     body->addLayout(top);
     top->addWidget(heading);
@@ -3237,7 +3276,7 @@ int main(int argc, char** argv) {
   app.setOrganizationName("LenovoLegionToolkit");
   app.setApplicationName("legion-toolkit");
   app.setDesktopFileName("lenovo-legion-toolkit");
-  app.setStyle("Fusion");
+  app.setStyle(new ui::ChevronStyle("Fusion"));
   Window window(test);
   if (test || !background || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
   return app.exec();

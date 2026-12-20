@@ -318,6 +318,16 @@ class Editor final : public QDialog {
       const auto obj = QJsonDocument::fromJson(QByteArray::fromStdString(*resp)).object();
       if (obj.value("ok").toBool()) {
         loadDaemonEvents(obj.value("events").toArray());
+        if (!obj.value("recording").toBool() && !obj.value("aborted_reason").toString().isEmpty()) {
+          daemonPoll.stop();
+          daemonRecording = false;
+          QSignalBlocker b(record);
+          record->setChecked(false);
+          record->setText("开始录制");
+          source->setEnabled(true);
+          globalCapture->setEnabled(backendStatus.evdev_ok);
+          info->setText("录制已自动停止：" + obj.value("aborted_reason").toString());
+        }
       }
     });
     surface->setObjectName("macroSurface");
@@ -707,12 +717,17 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   }
   auto *options = ui::column(nullptr, 9);
   body->addLayout(options,1);
-  auto *repeat = ui::Card(options,"↻    重复").add(new QComboBox);
+  auto repeatCard = ui::Card(options, "重复");
+  repeatCard.icon(37);
+  auto *repeat = repeatCard.add(new QComboBox);
   repeat->addItem("不重复");
   for (int i=2;i<=10;++i) repeat->addItem(QString("重复 %1 次").arg(i));
   repeat->setMinimumWidth(166);
-  auto *ignore = ui::Card(options,"◷    忽略延迟").add(new ui::Toggle("忽略延迟"));
-  auto interrupt = ui::Card(options,"⇥    按下其他键时中断");
+  auto ignoreCard = ui::Card(options, "忽略延迟");
+  ignoreCard.icon(38);
+  auto *ignore = ignoreCard.add(new ui::Toggle("忽略延迟"));
+  auto interrupt = ui::Card(options, "按下其他键时中断");
+  interrupt.icon(39);
   auto *interruptToggle = interrupt.add(new ui::Toggle("按下其他键时中断"));
   const auto initBackend = updateBackend(true, interruptToggle);
   QObject::connect(refreshBackend, &QPushButton::clicked, area, [=] {
@@ -720,7 +735,9 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   });
   Q_UNUSED(initBackend);
   options->addSpacing(8);
-  auto *source = ui::Card(options,"⚙    录制选项").add(new QComboBox);
+  auto sourceCard = ui::Card(options, "录制选项");
+  sourceCard.icon(7);
+  auto *source = sourceCard.add(new QComboBox);
   source->addItems(sources);
   source->setMinimumWidth(166);
   auto *record = new QPushButton("录制");

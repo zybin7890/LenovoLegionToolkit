@@ -212,7 +212,7 @@ void updateSettings(QVBoxLayout* v, QSettings& settings, bool test) {
 void softwareControls(QVBoxLayout* v, bool isolated) {
   Card status(v, "联想软件",
               "Vantage、Legion Zone、Legion Space 和 Lenovo Utility 使用 Windows 服务，Debian 无需停用。");
-  status.icon(16);
+  status.icon(34);
   for (auto unit : QStringList{"power-profiles-daemon", "tlp", "tuned", "legiond"}) {
     Card service(v, unit);
     service.icon(15);
@@ -313,7 +313,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
     }
   });
   Card cli(integrations, "命令行接口", "通过本地命令行获取状态，设备写入仍受系统服务权限控制。");
-  cli.icon(16);
+  cli.icon(35);
   const auto tool = QStandardPaths::findExecutable("llt");
   button(cli, "复制命令", [=] {
     QApplication::clipboard()->setText("llt status --json");

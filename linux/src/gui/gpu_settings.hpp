@@ -290,8 +290,8 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
   using namespace gpu_settings;
   auto state = std::make_shared<State>();
   ui::Card discrete(gpu, "独立显卡"), overclock(gpu, "显卡超频");
-  discrete.icon(2);
-  overclock.icon(7);
+  discrete.icon(30);
+  overclock.icon(31);
   auto* statusDot = new QLabel;
   statusDot->setFixedSize(10, 10);
   statusDot->setStyleSheet("background:#888;border-radius:5px;");

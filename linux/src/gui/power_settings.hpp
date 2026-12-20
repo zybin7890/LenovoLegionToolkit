@@ -67,7 +67,7 @@ inline std::function<void(const llt::SystemSnapshot&)> addPowerSettings(
   };
 
   Card night(home, "隔夜充电");
-  night.icon(1);
+  night.icon(27);
   auto* enabled = toggle(night, "power/night");
   Card restore(power, "启动时恢复性能模式", "启动工具箱时恢复上次使用的受支持模式。");
   auto* remember = toggle(restore, "power/restore");
