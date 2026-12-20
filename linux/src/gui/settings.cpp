@@ -19,6 +19,11 @@
 #include <QStandardPaths>
 #include <QVersionNumber>
 
+void addSmartFn(QVBoxLayout*,QSettings&,bool);
+bool smartFnSelfTest();
+std::function<void(const llt::SystemSnapshot&)> addHwinfo(QVBoxLayout*,QSettings&,bool);
+bool hwinfoSelfTest();
+void addLogoEditor(ui::Card,bool);
 namespace {
 using namespace ui;
 
@@ -277,6 +282,8 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
     box.setIconPixmap(logo.scaled(600, 400, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     box.exec();
   });
+  addLogoEditor(boot,isolated);
+  addSmartFn(keys,settings,test);
   Card fn(keys, "Fn 锁定", "切换功能键的默认行为。");
   auto* lock = fn.add(new Toggle("Fn 锁定"));
   QObject::connect(lock, &QCheckBox::clicked, lock, [=](bool on) {
@@ -292,6 +299,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   shortcuts(keys, settings, isolated, cycle, show, home);
   softwareControls(software, isolated);
   updateSettings(updates, settings, test);
+  auto hwinfo=addHwinfo(integrations,settings,test);
   Card sensors(integrations, "共享传感器数据", "仅供当前用户读取。");
   const auto runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
   const auto path = runtime + "/legion-toolkit-sensors.json";
@@ -311,6 +319,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   });
   Card(integrations, "命令行搜索路径", tool.isEmpty() ? "未在 PATH 中找到 llt" : tool);
   return [=, ac = std::optional<bool>{}, last = -1](const llt::SystemSnapshot& snap) mutable {
+    hwinfo(snap);
     lock->setEnabled(!isolated && snap.switches.fn_lock.has_value());
     lock->setChecked(snap.switches.fn_lock.value_or(false));
     if (!test && !runtime.isEmpty() && share->isChecked()) {
@@ -334,23 +343,12 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   };
 }
 
-void addBackupSettings(QVBoxLayout* v, QSettings& settings, bool test) {
-  Card backup(v, "备份设置", "保存本地配置，包含自动化规则和宏。请妥善保管。");
-  auto* save = backup.add(new QPushButton("导出"));
-  save->setEnabled(!test);
-  QObject::connect(save, &QPushButton::clicked, save, [=, &settings] {
-    auto path = QFileDialog::getSaveFileName(save, "备份设置", "LegionToolkit.conf", "配置文件 (*.conf)");
-    if (path.isEmpty()) return;
-    settings.sync();
-    QFile f(settings.fileName());
-    backup.hint(f.open(QIODevice::ReadOnly) && storeData(path, f.readAll()) ? "配置已导出" : "导出失败");
-  });
-}
+bool backupSelfTest();
 bool platformSettingsTest() {
   const QByteArray data =
       R"([{"prerelease":true,"assets":[{"name":"lenovo-legion-toolkit_3.0-1_amd64.deb"}]},{"assets":[{"name":"windows.exe"},{"name":"lenovo-legion-toolkit_2.3-1_amd64.deb"}]}])";
   const QDate d(2026, 12, 18);
   auto night = [d](int h) { return power_ui::nightDate(QDateTime(d, QTime(h, 0)), QTime(22, 0), QTime(6, 0)); };
-  return release(data, false) == "2.3-1" && release(data, true) == "3.0-1" && release("[]", false).isEmpty() &&
+  return backupSelfTest() && smartFnSelfTest() && hwinfoSelfTest() && release(data, false) == "2.3-1" && release(data, true) == "3.0-1" && release("[]", false).isEmpty() &&
          night(22) == d && night(2) == d.addDays(-1) && !night(6).isValid();
 }

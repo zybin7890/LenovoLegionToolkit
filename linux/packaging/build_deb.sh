@@ -30,6 +30,7 @@ strip --strip-unneeded \
   "${STAGE_DIR}/usr/bin/legion-toolkit-cli" \
   "${STAGE_DIR}/usr/bin/legion-toolkit"
 
+install -D -m 0755 "${SRC_DIR}/src/gui/boot_logo.py" "${STAGE_DIR}/usr/lib/lenovo-legion-toolkit/boot-logo"
 ln -s legion-toolkit-cli "${STAGE_DIR}/usr/bin/llt"
 
 # Install packaging assets
@@ -83,14 +84,14 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 2.3.0-1
+Version: 2.4.0-1
 Section: utils
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
-Depends: init-system-helpers, ${DEPENDS_LINE}, qt6-wayland, qt6-qpa-plugins
+Depends: init-system-helpers, python3, ${DEPENDS_LINE}, qt6-wayland, qt6-qpa-plugins
 Recommends: fonts-noto-cjk, kscreen, libkf6kcmutils-bin
-Suggests: fwupd, plasma-discover, brightnessctl, power-profiles-daemon, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, xdg-desktop-portal-kde, curl
+Suggests: pkexec, wine, fwupd, plasma-discover, brightnessctl, power-profiles-daemon, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, xdg-desktop-portal-kde, curl
 Maintainer: Lenovo Legion Toolkit Linux Contributors <noreply@example.org>
 Homepage: https://github.com/zybin7890/LenovoLegionToolkit
 Description: Native C++26 Linux control toolkit for Lenovo Legion laptops

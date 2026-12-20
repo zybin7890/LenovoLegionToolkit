@@ -3,6 +3,13 @@
 #include "widgets.hpp"
 #include "llt/types.hpp"
 #include <QDialog>
+#include <QDir>
+#include <QHeaderView>
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <sys/syscall.h>
+#include <signal.h>
+#include <unistd.h>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileInfo>
@@ -68,7 +75,7 @@ struct Nvml {
 struct State {
   QString slot, path;
   bool blocked = false;
-  QStringList tasks;
+  llt::GpuState snapshot;
   bool active() const {
     return !path.isEmpty() && read(path + "/vendor") == "0x10de" &&
            read(path + "/power/runtime_status") == "active";
@@ -78,6 +85,128 @@ struct State {
            QFileInfo(path + "/power/control").isWritable();
   }
 };
+
+// A process name or PID alone is not an identity. Pin the task while the dialog
+// is open, then recheck its executable, UIDs and GPU descriptors at confirmation.
+inline QString application(const llt::GpuProcessBlocker& task) {
+  if (!getuid() || getuid() != geteuid() || task.pid <= 1 || task.pid == getpid() || task.pid == getppid())
+    return {};
+  const QString base = "/proc/" + QString::number(task.pid);
+  QFile status(base + "/status");
+  if (!status.open(QIODevice::ReadOnly)) return {};
+  const auto ids = status.readAll().split('\n');
+  const auto own = QByteArray::number(getuid());
+  bool same = false;
+  for (const auto& line : ids)
+    if (line.startsWith("Uid:")) same = line.simplified() == "Uid: " + own + " " + own + " " + own + " " + own;
+  if (!same || read(base + "/comm").toStdString() != task.name) return {};
+  const auto exe = QFileInfo(base + "/exe").canonicalFilePath();
+  static const QStringList protectedApps{
+      "systemd", "dbus-daemon", "dbus-broker", "plasmashell", "ksmserver", "kwin_wayland",  "kwin_x11",
+      "Xorg",    "Xwayland",    "gnome-shell", "sway",        "Hyprland",  "legion-toolkit"};
+  if (exe.isEmpty() || protectedApps.contains(QFileInfo(exe).fileName())) return {};
+  const auto devices = ui::str(task.device).split(", ");
+  const QDir fds(base + "/fd");
+  static const QRegularExpression node("^/dev/(nvidia[0-9]+|dri/(card|renderD)[0-9]+)$");
+  for (const auto& name : fds.entryList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot, QDir::Unsorted)) {
+    const auto target = QFileInfo(fds.filePath(name)).symLinkTarget();
+    if (node.match(target).hasMatch() && devices.contains(target)) return exe;
+  }
+  return {};
+}
+
+inline void details(QWidget* parent, const std::shared_ptr<State>& current, bool isolated) {
+  QDialog dialog(parent);
+  dialog.setWindowTitle("独立显卡管理");
+  dialog.resize(740, 480);
+  auto* layout = new QVBoxLayout(&dialog);
+  auto* tabs = new QTabWidget;
+  layout->addWidget(tabs);
+  auto* apps = new QTreeWidget;
+  auto* cards = new QTreeWidget;
+  for (auto* table : {apps, cards}) {
+    table->setRootIsDecorated(false);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setAlternatingRowColors(true);
+  }
+  apps->setHeaderLabels({"应用程序", "PID", "设备", "可执行文件"});
+  cards->setHeaderLabels({"PCI 地址", "厂商", "设备 ID", "驱动", "DRM", "运行状态", "电源状态"});
+  tabs->addTab(apps, "占用进程");
+  tabs->addTab(cards, "显卡信息");
+  auto* note = ui::label("", "sub");
+  note->setWordWrap(true);
+  layout->addWidget(note);
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+  auto* update = buttons->addButton("刷新", QDialogButtonBox::ActionRole);
+  auto* quit = buttons->addButton("请求退出", QDialogButtonBox::ActionRole);
+  layout->addWidget(buttons);
+  QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  auto snapshot = current->snapshot;
+  std::vector<std::unique_ptr<QFile>> handles;
+  auto populate = [&] {
+    quit->setEnabled(false);
+    apps->clear();
+    cards->clear();
+    handles.clear();
+    snapshot = current->snapshot;
+    for (const auto& d : snapshot.devices)
+      new QTreeWidgetItem(cards,
+                          {ui::str(d.slot), ui::str(d.vendor_name), ui::str(d.device_id), ui::str(d.driver_model),
+                           ui::str(d.drm_card), ui::str(d.runtime_status), ui::str(d.power_state)});
+    for (const auto& task : snapshot.blockers) {
+      auto handle = std::make_unique<QFile>();
+      QString path;
+      if (!isolated && task.pid > 1 && getuid()) {
+        int fd = int(::syscall(SYS_pidfd_open, task.pid, 0));
+        if (fd >= 0) {
+          if (handle->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle))
+            path = application(task);
+          else
+            ::close(fd);
+        }
+      }
+      handles.emplace_back(std::move(handle));
+      auto* row =
+          new QTreeWidgetItem(apps, {ui::str(task.name), QString::number(task.pid), ui::str(task.device), path});
+      row->setToolTip(3, path.isEmpty() ? "无法确认进程身份、用户或设备，仅读取状态。" : path);
+    }
+    for (auto* table : {apps, cards})
+      for (int i = 0; i < table->columnCount() - 1; ++i) table->resizeColumnToContents(i);
+    note->setText(snapshot.blockers.empty()
+                      ? "未检测到占用独显的进程。"
+                      : "仅可请求当前用户的应用退出。先保存工作，再选择单个进程。刷新显示工具箱最近一次采样。");
+  };
+  QObject::connect(update, &QPushButton::clicked, &dialog, populate);
+  auto selection = [apps, tabs, quit] {
+    const auto rows = apps->selectedItems();
+    quit->setEnabled(tabs->currentIndex() == 0 && rows.size() == 1 && !rows.first()->text(3).isEmpty());
+  };
+  QObject::connect(apps, &QTreeWidget::itemSelectionChanged, &dialog, selection);
+  QObject::connect(tabs, &QTabWidget::currentChanged, &dialog, selection);
+  QObject::connect(quit, &QPushButton::clicked, &dialog, [&] {
+    const auto rows = apps->selectedItems();
+    if (isolated || rows.size() != 1) return;
+    const int index = apps->indexOfTopLevelItem(rows.first());
+    if (index < 0) return;
+    const auto path = rows.first()->text(3);
+    const auto task = snapshot.blockers.at(index);
+    const int fd = handles.at(index)->handle();
+    if (path.isEmpty() || fd < 0) return;
+    QMessageBox confirm(QMessageBox::Warning, "请求退出应用程序",
+                        QString("向 %1（PID %2）发送退出请求？未保存的工作可能丢失。").arg(path).arg(task.pid),
+                        QMessageBox::Yes | QMessageBox::No, &dialog);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes) return;
+    if (application(task) != path || ::syscall(SYS_pidfd_send_signal, fd, SIGTERM, nullptr, 0) != 0)
+      note->setText("应用状态已改变或权限不足，未发送退出请求。");
+    else
+      note->setText("已发送退出请求，请在下次采样后刷新。");
+    apps->clearSelection();
+  });
+  populate();
+  dialog.exec();
+}
 
 inline void clocks(QWidget* parent, const QString& slot, QSettings& settings) {
   Nvml api(slot);
@@ -163,12 +292,31 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
   ui::Card discrete(gpu, "独立显卡"), overclock(gpu, "显卡超频");
   discrete.icon(2);
   overclock.icon(7);
+  auto* info = discrete.add(new QPushButton("管理"));
   auto* stop = discrete.add(new QPushButton("停用"));
   auto* config = overclock.add(new QPushButton("频率设置"));
   stop->setEnabled(false);
   config->setEnabled(false);
-  QObject::connect(stop, &QPushButton::clicked, stop, [state, stop] {
+  const bool isolated = test || qEnvironmentVariableIsSet("LLT_SYSFS_ROOT") ||
+                        qEnvironmentVariableIsSet("LLT_PROC_ROOT") || qEnvironmentVariableIsSet("LLT_SOCKET_PATH");
+  QObject::connect(info, &QPushButton::clicked, info, [state, info, isolated] { details(info, state, isolated); });
+  auto previous = std::make_shared<QString>();
+  QObject::connect(stop, &QPushButton::clicked, stop, [state, stop, previous] {
     const QString path = state->path;
+    if (path.isEmpty()) return;
+    if (*previous == path && read(path + "/power/control") == "auto") {
+      if (QMessageBox::question(stop, "恢复电源策略", "撤销本次自动休眠设置？独显可能会被唤醒。",
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+      QFile file(path + "/power/control");
+      if (state->path != path || read(path + "/vendor") != "0x10de" || read(path + "/power/control") != "auto" ||
+          !file.open(QIODevice::WriteOnly | QIODevice::Unbuffered) || file.write("on\n", 3) != 3 ||
+          read(path + "/power/control") != "on")
+        return void(QMessageBox::warning(stop, "独立显卡", "未能确认原电源策略已恢复。"));
+      previous->clear();
+      stop->setEnabled(false);
+      return;
+    }
     if (!state->canSleep()) return;
     if (QMessageBox::question(stop, "独立显卡",
                               "允许内核在显卡空闲时自动休眠？不会关闭应用，连接外接屏时显卡可能保持活动。",
@@ -183,17 +331,18 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
     f.close();
     if (!ok || read(path + "/power/control") != "auto")
       QMessageBox::warning(stop, "独立显卡", "未能启用自动休眠，请检查电源管理权限。");
-    else
+    else {
+      *previous = path;
       stop->setEnabled(false);
+    }
   });
   QObject::connect(config, &QPushButton::clicked, config, [state, config, &settings] {
     const auto slot = state->slot;
     if (state->active()) clocks(config, slot, settings);
   });
-  return [state, stop, config, discrete, overclock, test](const llt::SystemSnapshot& s) {
+  return [state, stop, config, discrete, overclock, isolated, previous](const llt::SystemSnapshot& s) {
     *state = State{};
-    const bool isolated =
-        test || qEnvironmentVariableIsSet("LLT_SYSFS_ROOT") || qEnvironmentVariableIsSet("LLT_PROC_ROOT");
+    state->snapshot = s.gpu;
     static const QRegularExpression pci("^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]$");
     for (const auto& d : s.gpu.devices) {
       auto slot = ui::str(d.slot);
@@ -207,7 +356,11 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
     }
     state->blocked = !s.gpu.blockers.empty() || !s.gpu.hybrid_mode.value_or(false) || s.gpu.devices.size() < 2;
     bool active = state->active();
-    stop->setEnabled(state->canSleep());
+    const bool undo =
+        !previous->isEmpty() && *previous == state->path && read(state->path + "/power/control") == "auto";
+    if (!undo) previous->clear();
+    stop->setText(undo ? "撤销休眠策略" : "停用");
+    stop->setEnabled(undo || state->canSleep());
     config->setEnabled(active);
     if (state->path.isEmpty())
       discrete.hint("未识别到可控制的单张 NVIDIA 独显");

@@ -1,4 +1,4 @@
-# Lenovo Legion Toolkit for Debian · 2.3.0
+# Lenovo Legion Toolkit for Debian · 2.4.0
 
 本目录提供 Debian 13 amd64、KDE Plasma 6 Wayland 版。Qt 6 桌面程序、命令行和系统服务使用 C++26，设备型号、BIOS 和内核信息由 C23 模块读取。Windows WPF 版保留在仓库其他目录。
 
@@ -7,7 +7,7 @@
 在包含下载包的目录执行以下命令。
 
 ```sh
-sudo apt install ./lenovo-legion-toolkit_2.3.0-1_amd64.deb
+sudo apt install ./lenovo-legion-toolkit_2.4.0-1_amd64.deb
 llt status --json
 legion-toolkit
 ```
@@ -25,26 +25,37 @@ legion-toolkit
 - 自动化页支持手动、工具箱启动、电源接入或断开、电量升降到阈值、每日定时、显示器数量增减、周期、时段、进程启动与退出、性能模式、显卡模式、锁屏与解锁、睡眠恢复。展开卡片可在同一组内上移或下移规则，在编辑窗口拖动动作调整执行顺序。规则需要工具箱驻留，按刷新间隔检查。独立的系统服务可在界面退出后执行插拔电源策略，保存于 `/etc/lenovo-legion-toolkit/automation.ini`。避免为两者配置冲突动作。
 - 宏页数字键盘用于选择录制槽位，录制后需单独绑定快捷键。保留八个预设操作，支持录制自定义按键及鼠标按键、移动、滚轮、编辑延迟、重复播放和绑定 KDE 全局快捷键。键盘录制仅限录制控件，鼠标录制仅限指定区域，Esc 停止。按键序列保存在本地用户设置中，请勿录入密码。回放依赖桌面门户的 RemoteDesktop 对应输入设备授权，授权后有两秒时间切换窗口。
 - 驱动与更新页接入 fwupd 和 KDE Discover。设置页提供应用行为、外观、电源、显示、智能按键、软件控制、更新和集成。支持主题、强调色、背景图片、窗口位置、紧凑布局、登录启动、托盘行为、锁定窗口大小、置顶和刷新间隔。窗口置顶取决于桌面环境。
-- 设备控制取决于内核与固件。Windows 专用 WMI、联想驱动安装器、启动徽标写入、按修饰键临时切换 Fn 锁、HWiNFO 共享内存和部分自动化条件尚未移植。模拟 sysfs 无法证明实际 EC 或固件行为。
+- 设备控制取决于内核与固件。Windows 专用 WMI、联想驱动安装器、独显驱动重启和部分自动化条件尚未移植。模拟 sysfs 无法证明实际 EC 或固件行为。
 
-## 2.3 设备与桌面功能
+## 设备与桌面功能
 
 - 主页的隔夜充电按设置里的时段切换电池养护模式。仅当工具箱自己开启养护时才请求恢复。工具箱退出期间不会切换，养护电量由固件决定。电源页还可选择启动时恢复性能模式或联动 power-profiles-daemon。
 - 独显停用通过 Linux 运行时电源管理允许空闲休眠。需要混合模式、空闲独显和对应设备写权限。NVIDIA 频率偏移仅在打开面板后查询 NVML。调整偏移有稳定性风险，工具箱不会自动套用上次配置。真机写入未验证。
-- 显示页可在供电方式切换时请求恢复亮度，启动徽标仅能预览。智能按键通过 KDE 全局快捷键绑定操作。排除刷新率只影响绑定的刷新率循环操作。软件控制页通过 systemd 查询和启停 Linux 服务，变更需确认及系统授权。
+- 显示页可在供电方式切换时请求恢复亮度。智能按键通过 KDE 全局快捷键绑定操作。排除刷新率只影响绑定的刷新率循环操作。软件控制页通过 systemd 查询和启停 Linux 服务，变更需确认及系统授权。
 - 更新默认只手动检查。可选择本地 APT 候选版本或查询 GitHub 发布的 amd64 包。不会下载或安装。集成页可将传感器读数写入当前用户运行目录的 legion-toolkit-sensors.json。CLI 随包安装在 /usr/bin，命令行访问仍受服务授权约束。
-- 应用行为页可导出本机配置，含宏和自动化规则。请保管好导出的文件。
+- 智能 Fn 锁支持按住 Alt 或任一 Alt、Ctrl、Shift 键 180 毫秒后临时关闭 Fn 锁，松开后尝试恢复。Wayland 下仅在工具箱获得焦点时有效。独显管理可查看设备和占用程序。仅可请求当前用户的单个应用退出，请先保存工作。
+- 集成页在普通用户已有的 Wine 环境中可通过 wine reg.exe 发布 HWiNFO64 自定义传感器。启用需要确认，更新会替换 Wine 当前用户注册表的 Lenovo Legion Toolkit 传感器分组。关闭或正常退出时尝试清除此分组。
+- 应用行为页提供桌面通知、传感器叠加显示、事件日志和脚本控制台。CLI 模式按行执行 llt 命令。C# 模式依赖用户安装的 Roslyn csi，使用独立进程，不保留上一次的脚本变量。脚本以当前用户权限运行，请只使用自己信任的代码。
+- 启动徽标可在显示页预览。写入仅支持通过 Lenovo Logo DIY 检测、固件允许 BMP、EFI 分区已挂载在 /boot/efi 且变量可写的设备，需要 pkexec 授权。不改变固件变量保护属性。其他格式的已有徽标不会被覆盖。写入和回滚仅经过临时文件测试，未在真机验证。
+
+## 配置导入与导出
+
+在设置的应用行为页找到配置备份。导出生成带校验值的 LegionToolkit-backup.ini，包含本地界面偏好、灯光方案、宏和自动化规则。文件可能含有个人路径和录制内容。校验值用于发现损坏，不能证明来源可信。
+
+导入支持本应用导出的 INI 和旧版 Qt 配置 .conf、.bak。预览会列出变更数量，确认后在当前配置旁生成带时间戳的 .bak，写入后重新读取校验。成功后工具箱退出，再次启动加载新配置。自动化规则及硬件策略可能在下一次启动生效。不要导入不受信任的文件。
+
+配置不包括壁纸文件本身、KDE 全局快捷键、登录启动项、系统服务配置和机器专属运行状态。当前机器的 Wine 前缀授权、显卡偏移及电池计时保持不变。正在由工具箱控制隔夜充电时，请先关闭该功能并等待恢复。
 
 ## 从源码构建
 
 在本目录使用 Debian 13 的 GCC 14 和 CMake 3.31。
 
 ```sh
-sudo apt install build-essential cmake qt6-base-dev qt6-wayland libkf6globalaccel-dev fonts-noto-cjk
+sudo apt install python3 build-essential cmake qt6-base-dev qt6-wayland libkf6globalaccel-dev fonts-noto-cjk
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
-bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.3.0-1_amd64.deb"
+bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.4.0-1_amd64.deb"
 ```
 
 在 Plasma 会话执行 `QT_QPA_PLATFORM=wayland legion-toolkit --self-test`，检查九页导航、主题、灯光配置选择、自动化条件与按键录制。设置 LLT_SCREENSHOT 可输出主页以及同目录下带页面后缀的电池、键盘、自动化和宏截图。无桌面时自测使用 Qt offscreen。硬件测试通过 LLT_SYSFS_ROOT 和 LLT_PROC_ROOT 指向测试目录，IPC 测试通过 LLT_SOCKET_PATH 使用独立套接字。

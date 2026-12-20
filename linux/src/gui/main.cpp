@@ -38,6 +38,7 @@
 #include <QSaveFile>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSlider>
 #include <QSpinBox>
@@ -51,8 +52,19 @@
 #include <functional>
 #include <iostream>
 
+std::function<void(const llt::SystemSnapshot&)> addDesktopTools(QVBoxLayout*, QSettings&, QSystemTrayIcon*, bool);
+bool desktopToolsTest();
 QVBoxLayout* addLampEditor(QVBoxLayout*, bool);
 bool lampEditorSelfTest();
+
+bool validMacroBackup(const QVariantList& rows) {
+  return !macro_ui::parse(rows).isEmpty();
+}
+
+bool validActionBackup(const QString& spec) {
+  const auto command = spec.section(':', 0, 0);
+  return std::ranges::any_of(automation::steps, [&](auto step) { return command == step.command; });
+}
 
 namespace {
 using namespace ui;
@@ -1534,7 +1546,10 @@ class Window final : public QWidget {
       auto* page = new QWidget;
       int index = content->addWidget(page);
       categories->addButton(button,index);
-      connect(button,&QPushButton::clicked,content,[content,index]{ content->setCurrentIndex(index); });
+      connect(button,&QPushButton::clicked,content,[this,content,index]{
+        content->setCurrentIndex(index);
+        if (auto* page=qobject_cast<QScrollArea*>(pages->currentWidget())) page->verticalScrollBar()->setValue(0);
+      });
       auto* group = column(page,10);
       group->setAlignment(Qt::AlignTop);
       return group;
@@ -1716,6 +1731,7 @@ class Window final : public QWidget {
     setting("记住窗口位置和大小","Wayland 下窗口位置由桌面环境决定。","remember",11,[this](bool on) {
       if (!test && !on) settings.remove("windowGeometry");
     });
+    render.emplace_back(addDesktopTools(v,settings,tray,test));
     addBackupSettings(v,settings,test);
     auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
     rate->setSuffix(" s");
@@ -1727,7 +1743,7 @@ class Window final : public QWidget {
   }
 
   void runTest() {
-    bool ok = lampEditorSelfTest() && ::automation::checkTriggers() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
+    bool ok = desktopToolsTest() && lampEditorSelfTest() && ::automation::checkTriggers() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
               parse_automation_ini(serialize_automation_ini(load_automation_config())).has_value();
     for (int i = 0; i < pages->count(); i++) {
       nav->button(i)->click();

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 2.3.0 LANGUAGES C CXX)
+project(lenovo_legion_toolkit VERSION 2.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,11 @@ if(LLT_BUILD_GUI)
   add_executable(legion-toolkit
     src/gui/main.cpp
     src/gui/settings.cpp
+    src/gui/backup.cpp
+    src/gui/smart_fn.cpp
+    src/gui/hwinfo.cpp
+    src/gui/logo.cpp
+    src/gui/desktop_tools.cpp
     src/gui/lamp_editor.cpp
     src/gui/extras.hpp
     src/gui/machine.c
@@ -81,10 +86,15 @@ install(TARGETS legion-toolkitd RUNTIME DESTINATION sbin)
 install(TARGETS legion-toolkit-cli RUNTIME DESTINATION bin)
 if(LLT_BUILD_GUI)
   install(TARGETS legion-toolkit RUNTIME DESTINATION bin)
+  install(PROGRAMS src/gui/boot_logo.py DESTINATION lib/lenovo-legion-toolkit RENAME boot-logo)
 endif()
 
 if(LLT_BUILD_TESTS)
   enable_testing()
+  if(LLT_BUILD_GUI)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME test_boot_logo COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_boot_logo.py)
+  endif()
 
   add_executable(test_lamp tests/test_lamp.cpp)
   target_link_libraries(test_lamp PRIVATE llt_compile_options Threads::Threads)

@@ -708,6 +708,11 @@ QVBoxLayout* addLampEditor(QVBoxLayout* v, bool test) {
   return ui::column(zones, 8);
 }
 
+bool validLampBackup(const QByteArray& data) {
+  Scene scene;
+  return decode(data, scene);
+}
+
 bool lampEditorSelfTest() {
   Selection seen;
   for (auto k : keys) {
