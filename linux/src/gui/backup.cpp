@@ -46,8 +46,8 @@ bool valid(QString key, QVariant v) {
                                  "integrations/share"};
   static const QMap<QString, int> bounds{{"themeMode", 2},      {"accentMode", 2},      {"dim", 100},
                                          {"blur", 50},          {"stretch", 3},         {"seconds", 60},
-                                         {"keys/smartFn", 2},   {"desktop/corner", 3},  {"updates/period", 3},
-                                         {"updates/source", 1}, {"updates/channel", 1}, {"lighting/last", 6}};
+                                         {"keys/smartFn", 3},   {"desktop/corner", 3},  {"updates/period", 3},
+                                         {"updates/source", 1}, {"updates/channel", 2}, {"lighting/last", 6}};
   if (flags.contains(key)) return QStringList{"true", "false", "0", "1"}.contains(v.toString());
   if (bounds.contains(key)) {
     bool ok = false;
@@ -240,6 +240,8 @@ bool backupSelfTest() {
   if (!dir.isValid()) return false;
   Values sample{
       {"themeMode", 2},
+      {"keys/smartFn", 3},
+      {"updates/channel", 2},
       {"excludedHz", QStringList{"60", "120"}},
       {"power/start", QTime(22, 15)},
       {"macros/pad0/steps", QVariantList{QVariantMap{{"key", 30}, {"down", true}}, QVariantMap{{"key", 30}, {"down", false}, {"delay", 15}}}},
@@ -248,6 +250,8 @@ bool backupSelfTest() {
   auto packed = pack(sample);
   auto restored = parse(packed, false);
   if (!restored || restored->value("themeMode").toInt() != 2 ||
+      restored->value("keys/smartFn").toInt() != 3 ||
+      restored->value("updates/channel").toInt() != 2 ||
       restored->value("power/start").toTime() != QTime(22, 15) ||
       restored->value("macros/pad0/steps") != sample["macros/pad0/steps"] ||
       restored->value("automation/rules") != sample["automation/rules"] || !parse(ini(sample), true) ||

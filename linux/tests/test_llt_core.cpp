@@ -124,16 +124,42 @@ int main() {
   ::unsetenv("LLT_SYSFS_ROOT");
   ::unsetenv("LLT_PROC_ROOT");
 
-  // 4. Config INI roundtrip
+  // 4. Config INI roundtrip (including extended Linux-feasible profile actions)
   llt::AutomationConfig cfg;
   cfg.enabled = true;
   cfg.poll_interval_ms = 1500;
   cfg.on_ac.power_mode = llt::PowerMode::Performance;
   cfg.on_ac.kbd_brightness = 2;
   cfg.on_ac.overdrive = true;
+  cfg.on_ac.rapid_charge = true;
+  cfg.on_ac.fn_lock = true;
+  cfg.on_ac.touchpad = true;
+  cfg.on_ac.camera_power = true;
+  cfg.on_ac.usb_charging = true;
+  cfg.on_ac.power_led = true;
+  cfg.on_ac.fan_max_speed = false;
+  cfg.on_ac.display_refresh_hz = 240;
+  cfg.on_ac.display_resolution = "2560x1600";
+  cfg.on_ac.display_hdr = true;
+  cfg.on_ac.display_brightness = 80;
+  cfg.on_ac.gpu_hybrid_mode = false;
+  cfg.on_ac.audio_volume = 65;
+  cfg.on_ac.audio_mute = false;
+  cfg.on_ac.mic_mute = false;
+  cfg.on_ac.wifi = true;
+  cfg.on_ac.kbd_rgb_zones = std::array<llt::RgbColor, 4>{{{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}}};
   cfg.on_battery.power_mode = llt::PowerMode::Quiet;
   cfg.on_battery.kbd_brightness = 0;
   cfg.on_battery.conservation_mode = true;
+  cfg.on_battery.overnight_charge = true;
+  cfg.on_battery.display_refresh_hz = 60;
+  cfg.on_battery.gpu_hybrid_mode = true;
+  cfg.on_battery.gpu_kill_apps = true;
+  cfg.on_battery.display_turn_off = false;
+  cfg.on_battery.notification_text = "Battery saver active";
+  cfg.on_battery.macro_id = "pad1";
+  cfg.on_battery.script_path = "/usr/local/bin/battery-hook.sh";
+  cfg.on_battery.script_args = "--quiet";
   const auto ini_path = env.root / "config.ini";
   LLT_CHECK(llt::save_automation_config(cfg, ini_path).has_value());
   ::setenv("LLT_SYSTEM_CONFIG", (env.root / "system/config.ini").c_str(), 1);
@@ -142,8 +168,84 @@ int main() {
   LLT_CHECK(loaded.enabled == true);
   LLT_CHECK(loaded.poll_interval_ms == 1500);
   LLT_CHECK(loaded.on_ac.power_mode == llt::PowerMode::Performance);
+  LLT_CHECK(loaded.on_ac.rapid_charge == true);
+  LLT_CHECK(loaded.on_ac.fn_lock == true);
+  LLT_CHECK(loaded.on_ac.display_refresh_hz == 240);
+  LLT_CHECK(loaded.on_ac.display_resolution == "2560x1600");
+  LLT_CHECK(loaded.on_ac.display_hdr == true);
+  LLT_CHECK(loaded.on_ac.display_brightness == 80);
+  LLT_CHECK(loaded.on_ac.gpu_hybrid_mode == false);
+  LLT_CHECK(loaded.on_ac.audio_volume == 65);
+  LLT_CHECK(loaded.on_ac.kbd_rgb_zones.has_value() && (*loaded.on_ac.kbd_rgb_zones)[0].r == 255);
   LLT_CHECK(loaded.on_battery.power_mode == llt::PowerMode::Quiet);
+  LLT_CHECK(loaded.on_battery.overnight_charge == true);
+  LLT_CHECK(loaded.on_battery.display_refresh_hz == 60);
+  LLT_CHECK(loaded.on_battery.gpu_kill_apps == true);
+  LLT_CHECK(loaded.on_battery.macro_id == "pad1");
+  LLT_CHECK(loaded.on_battery.notification_text == "Battery saver active");
+  LLT_CHECK(loaded.on_battery.script_path == "/usr/local/bin/battery-hook.sh");
+  LLT_CHECK(loaded.on_battery.script_args == "--quiet");
   ::unsetenv("LLT_CONFIG_PATH");
+
+  // 4b. Structured AutomationRule / AutomationStep bijection, INI & JSON roundtrip, validation
+  for (int i = 0; i <= static_cast<int>(llt::AutomationTriggerKind::UserInactivity); ++i) {
+    const auto k = static_cast<llt::AutomationTriggerKind>(i);
+    LLT_CHECK(llt::parse_automation_trigger(llt::to_string(k)) == k);
+  }
+  for (int i = 0; i <= static_cast<int>(llt::AutomationActionKind::Delay); ++i) {
+    const auto k = static_cast<llt::AutomationActionKind>(i);
+    LLT_CHECK(llt::parse_automation_action(llt::to_string(k)) == k);
+  }
+  llt::AutomationRule ac_rule;
+  ac_rule.id = "r1";
+  ac_rule.name = "Gaming | Boost";
+  ac_rule.enabled = true;
+  ac_rule.trigger = llt::AutomationTriggerKind::GameStarted;
+  ac_rule.steps = {
+      {llt::AutomationActionKind::PowerMode, "performance", "", false, true},
+      {llt::AutomationActionKind::FanMaxSpeed, "on", "", false, true},
+      {llt::AutomationActionKind::DisplayRefreshRate, "240", "", false, true},
+      {llt::AutomationActionKind::DisplayHdr, "on", "", false, true},
+      {llt::AutomationActionKind::KbdRgbZones, "#ff0000,#00ff00,#0000ff,#ffffff", "", false, true},
+      {llt::AutomationActionKind::Notification, "Game|Boost ON", "", false, true},
+      {llt::AutomationActionKind::RunScript, "/usr/bin/true", "--flag", true, false},
+  };
+  llt::AutomationRule dc_rule;
+  dc_rule.id = "r2";
+  dc_rule.name = "Battery Saver";
+  dc_rule.enabled = true;
+  dc_rule.trigger = llt::AutomationTriggerKind::BatteryBelow;
+  dc_rule.battery_pct = 30;
+  dc_rule.steps = {
+      {llt::AutomationActionKind::ConservationMode, "on", "", false, true},
+      {llt::AutomationActionKind::DisplayRefreshRate, "60", "", false, true},
+      {llt::AutomationActionKind::SpeakerVolume, "35", "", false, true},
+      {llt::AutomationActionKind::DeactivateGpuKillApps, "", "", false, true},
+      {llt::AutomationActionKind::Macro, "pad0", "", false, true},
+  };
+  const auto rules_path = env.root / "rules.ini";
+  LLT_CHECK(llt::save_automation_rules({ac_rule, dc_rule}, rules_path).has_value());
+  const auto loaded_rules = llt::load_automation_rules(rules_path);
+  LLT_CHECK(loaded_rules.size() == 2);
+  LLT_CHECK(loaded_rules[0].name == "Gaming | Boost");
+  LLT_CHECK(loaded_rules[0].trigger == llt::AutomationTriggerKind::GameStarted);
+  LLT_CHECK(loaded_rules[0].steps.size() == 7);
+  LLT_CHECK(loaded_rules[0].steps[5].value == "Game|Boost ON");
+  LLT_CHECK(loaded_rules[0].steps[6].wait_for_exit == true && loaded_rules[0].steps[6].silent == false);
+  LLT_CHECK(loaded_rules[1].battery_pct == 30);
+  LLT_CHECK(llt::to_json(loaded_rules[0]).find("\"trigger\":\"game_started\"") != std::string::npos);
+
+  // Negative rule validation checks
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::RunScript, "relative.sh", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::RunScript, "/tmp/../evil.sh", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::CloseApp, "/usr/bin/app", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::DisplayRefreshRate, "10", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::DisplayResolution, "badres", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::KbdRgbZones, "#ff0000,#00ff00", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::SpeakerVolume, "150", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::Delay, "0", ""}).has_value());
+  LLT_CHECK(!llt::validate_automation_step({llt::AutomationActionKind::Macro, "../escape", ""}).has_value());
+  LLT_CHECK(!llt::parse_automation_rules_ini("[rule.0]\nname=Bad\ntrigger=bogus\nstep=delay|1\n").has_value());
 
   // 5. Security / negative parser tests
   LLT_CHECK(!llt::parse_and_validate_ipc_request("SET_MODE ../performance").has_value());

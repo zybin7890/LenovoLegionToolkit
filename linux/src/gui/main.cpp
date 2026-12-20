@@ -24,7 +24,12 @@
 #include <QButtonGroup>
 #include <QCloseEvent>
 #include <QColorDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QFormLayout>
+#include <QInputDialog>
+#include <QListWidget>
 #include <QStyleHints>
 #include <QComboBox>
 #include <QFile>
@@ -46,11 +51,15 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
+#include <QTimeEdit>
 #include <QTimer>
+#include <QUuid>
 #include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 #include <functional>
 #include <iostream>
+#include <signal.h>
+#include <unistd.h>
 
 std::function<void(const llt::SystemSnapshot&)> addDesktopTools(QVBoxLayout*, QSettings&, QSystemTrayIcon*, bool);
 bool desktopToolsTest();
@@ -258,6 +267,1080 @@ struct Update {
   Result result;
 };
 
+namespace automation_v2 {
+using llt::AutomationActionKind;
+using llt::AutomationRule;
+using llt::AutomationStep;
+using llt::AutomationTriggerKind;
+
+inline QString triggerLabel(AutomationTriggerKind k) {
+  switch (k) {
+    case AutomationTriggerKind::Manual: return "手动运行";
+    case AutomationTriggerKind::Startup: return "工具箱启动时";
+    case AutomationTriggerKind::AcConnected: return "接通电源适配器时";
+    case AutomationTriggerKind::AcDisconnected: return "断开电源适配器时";
+    case AutomationTriggerKind::LowWattageAcConnected: return "接通低功率适配器时";
+    case AutomationTriggerKind::BatteryBelow: return "电量降至阈值时";
+    case AutomationTriggerKind::BatteryAbove: return "电量升至阈值时";
+    case AutomationTriggerKind::Time: return "每天定时";
+    case AutomationTriggerKind::TimeRange: return "进入时间段";
+    case AutomationTriggerKind::Periodic: return "周期执行";
+    case AutomationTriggerKind::ExternalDisplayConnected: return "外接显示器连接时";
+    case AutomationTriggerKind::ExternalDisplayDisconnected: return "外接显示器断开时";
+    case AutomationTriggerKind::ProcessStarted: return "指定进程启动时";
+    case AutomationTriggerKind::ProcessExited: return "指定进程退出时";
+    case AutomationTriggerKind::GameStarted: return "游戏启动时";
+    case AutomationTriggerKind::GameStopped: return "游戏退出时";
+    case AutomationTriggerKind::PowerModeChanged: return "性能模式切换至";
+    case AutomationTriggerKind::HybridModeEnabled: return "进入混合显卡模式时";
+    case AutomationTriggerKind::HybridModeDisabled: return "进入独显直连模式时";
+    case AutomationTriggerKind::SessionLocked: return "锁定屏幕时";
+    case AutomationTriggerKind::SessionUnlocked: return "解锁屏幕时";
+    case AutomationTriggerKind::Resume: return "从睡眠恢复时";
+    case AutomationTriggerKind::LidClosed: return "合上盖子时";
+    case AutomationTriggerKind::LidOpened: return "打开盖子时";
+    case AutomationTriggerKind::WifiConnected: return "连接 Wi-Fi 时";
+    case AutomationTriggerKind::WifiDisconnected: return "断开 Wi-Fi 时";
+    case AutomationTriggerKind::UserInactivity: return "用户空闲超时";
+  }
+  return "手动运行";
+}
+
+inline QString actionLabel(AutomationActionKind k) {
+  switch (k) {
+    case AutomationActionKind::PowerMode: return "性能模式";
+    case AutomationActionKind::FanMaxSpeed: return "风扇全速";
+    case AutomationActionKind::ConservationMode: return "电池养护模式";
+    case AutomationActionKind::RapidCharge: return "快速充电";
+    case AutomationActionKind::OvernightCharge: return "隔夜充电";
+    case AutomationActionKind::DisplayRefreshRate: return "屏幕刷新率";
+    case AutomationActionKind::DisplayResolution: return "屏幕分辨率";
+    case AutomationActionKind::DisplayHdr: return "屏幕 HDR";
+    case AutomationActionKind::DisplayBrightness: return "内置屏幕亮度";
+    case AutomationActionKind::DisplayTurnOff: return "关闭显示器";
+    case AutomationActionKind::DisplayTurnOn: return "唤醒显示器";
+    case AutomationActionKind::KbdPreset: return "键盘背光预设";
+    case AutomationActionKind::KbdBrightness: return "键盘背光亮度";
+    case AutomationActionKind::KbdRgbZones: return "四区键盘 RGB";
+    case AutomationActionKind::Overdrive: return "屏幕响应时间加速";
+    case AutomationActionKind::HybridMode: return "显卡工作模式";
+    case AutomationActionKind::DeactivateGpuKillApps: return "停用独显并退出占用应用";
+    case AutomationActionKind::FnLock: return "Fn 锁定";
+    case AutomationActionKind::TouchpadLock: return "触摸板开关";
+    case AutomationActionKind::CameraPower: return "摄像头供电";
+    case AutomationActionKind::UsbCharging: return "关机 USB 供电";
+    case AutomationActionKind::PowerLed: return "电源按钮指示灯";
+    case AutomationActionKind::Macro: return "运行宏";
+    case AutomationActionKind::CloseApp: return "关闭应用";
+    case AutomationActionKind::ShowApp: return "显示主窗口";
+    case AutomationActionKind::RunScript: return "运行脚本/程序";
+    case AutomationActionKind::Notification: return "显示通知";
+    case AutomationActionKind::PlaySound: return "播放提示音";
+    case AutomationActionKind::SpeakerMute: return "扬声器静音";
+    case AutomationActionKind::SpeakerVolume: return "扬声器音量";
+    case AutomationActionKind::MicrophoneMute: return "麦克风静音";
+    case AutomationActionKind::Wifi: return "Wi-Fi 开关";
+    case AutomationActionKind::AirplaneMode: return "飞行模式";
+    case AutomationActionKind::Delay: return "等待";
+  }
+  return "等待";
+}
+
+inline QString defaultStepValue(AutomationActionKind k) {
+  switch (k) {
+    case AutomationActionKind::PowerMode: return "balanced";
+    case AutomationActionKind::KbdPreset: return "high";
+    case AutomationActionKind::KbdBrightness: return "2";
+    case AutomationActionKind::KbdRgbZones: return "#4cc2ff,#4cc2ff,#4cc2ff,#4cc2ff";
+    case AutomationActionKind::DisplayRefreshRate: return "60";
+    case AutomationActionKind::DisplayResolution: return "1920x1080";
+    case AutomationActionKind::DisplayBrightness: return "70";
+    case AutomationActionKind::SpeakerVolume: return "50";
+    case AutomationActionKind::Delay: return "2";
+    case AutomationActionKind::Notification: return "自动化已执行";
+    case AutomationActionKind::Macro: return "pad0";
+    case AutomationActionKind::DisplayTurnOff:
+    case AutomationActionKind::DisplayTurnOn:
+    case AutomationActionKind::DeactivateGpuKillApps:
+    case AutomationActionKind::ShowApp:
+      return {};
+    default: return "on";
+  }
+}
+
+inline QString stepSummary(const AutomationStep& s) {
+  const auto label = actionLabel(s.kind);
+  if (s.value.empty()) return label;
+  QString val = QString::fromStdString(s.value);
+  if (val == "on") val = "开启";
+  else if (val == "off") val = "关闭";
+  else if (val == "quiet") val = "安静";
+  else if (val == "balanced") val = "均衡";
+  else if (val == "performance") val = "性能";
+  else if (val == "extreme") val = "极致";
+  else if (val == "custom") val = "自定义";
+  else if (s.kind == AutomationActionKind::DisplayRefreshRate) val += " Hz";
+  else if (s.kind == AutomationActionKind::DisplayBrightness ||
+           s.kind == AutomationActionKind::SpeakerVolume) val += "%";
+  else if (s.kind == AutomationActionKind::Delay) val += " 秒";
+  return label + " · " + val;
+}
+
+inline bool isProtectedProcessName(const QString& name) {
+  static const QStringList kProtected{
+      "systemd", "dbus-daemon", "dbus-broker", "plasmashell", "ksmserver",
+      "kwin_wayland", "kwin_x11", "Xorg", "Xwayland", "gnome-shell",
+      "sway", "Hyprland", "legion-toolkit", "legion-toolkitd"};
+  return kProtected.contains(name);
+}
+
+struct Sample {
+  std::optional<bool> ac;
+  bool lowWattAc = false;
+  int battery = -1;
+  int screens = 0;
+  QTime clock;
+  llt::PowerMode mode = llt::PowerMode::Unknown;
+  std::optional<bool> hybrid;
+  std::optional<bool> lidClosed;
+  QString wifiSsid;
+  bool gameActive = false;
+  std::optional<QSet<QString>> processes;
+};
+
+inline bool matches(const AutomationRule& r, const std::optional<Sample>& prev, const Sample& now) {
+  using T = AutomationTriggerKind;
+  if (!prev) return r.trigger == T::Startup;
+  const auto& old = *prev;
+  switch (r.trigger) {
+    case T::AcConnected: return old.ac == false && now.ac == true;
+    case T::AcDisconnected: return old.ac == true && now.ac == false;
+    case T::LowWattageAcConnected: return !old.lowWattAc && now.lowWattAc;
+    case T::BatteryBelow: return old.battery > r.battery_pct && now.battery >= 0 && now.battery <= r.battery_pct;
+    case T::BatteryAbove: return old.battery >= 0 && old.battery < r.battery_pct && now.battery >= r.battery_pct;
+    case T::Time: {
+      const auto t = QTime::fromString(QString::fromStdString(r.time_start), "HH:mm");
+      return t.isValid() && old.clock != now.clock && t.hour() == now.clock.hour() && t.minute() == now.clock.minute();
+    }
+    case T::TimeRange: {
+      const auto a = QTime::fromString(QString::fromStdString(r.time_start), "HH:mm");
+      const auto b = QTime::fromString(QString::fromStdString(r.time_end), "HH:mm");
+      if (!a.isValid() || !b.isValid() || a == b) return false;
+      auto in = [=](QTime t) { return a < b ? (t >= a && t < b) : (t >= a || t < b); };
+      return !in(old.clock) && in(now.clock);
+    }
+    case T::Periodic:
+      return r.periodic_minutes > 0 && old.clock != now.clock &&
+             ((now.clock.hour() * 60 + now.clock.minute()) % r.periodic_minutes == 0);
+    case T::ExternalDisplayConnected: return now.screens > old.screens;
+    case T::ExternalDisplayDisconnected: return now.screens < old.screens;
+    case T::ProcessStarted:
+    case T::ProcessExited: {
+      if (!old.processes || !now.processes) return false;
+      const auto name = QString::fromStdString(r.target_name);
+      const bool b0 = old.processes->contains(name), b1 = now.processes->contains(name);
+      return b0 != b1 && b1 == (r.trigger == T::ProcessStarted);
+    }
+    case T::GameStarted: return !old.gameActive && now.gameActive;
+    case T::GameStopped: return old.gameActive && !now.gameActive;
+    case T::PowerModeChanged:
+      return old.mode != llt::PowerMode::Unknown && now.mode != llt::PowerMode::Unknown &&
+             now.mode != old.mode && now.mode == r.trigger_mode;
+    case T::HybridModeEnabled: return old.hybrid == false && now.hybrid == true;
+    case T::HybridModeDisabled: return old.hybrid == true && now.hybrid == false;
+    case T::LidClosed: return old.lidClosed == false && now.lidClosed == true;
+    case T::LidOpened: return old.lidClosed == true && now.lidClosed == false;
+    case T::WifiConnected:
+      if (now.wifiSsid.isEmpty() || old.wifiSsid == now.wifiSsid) return false;
+      return r.target_name.empty() || QString::fromStdString(r.target_name) == now.wifiSsid;
+    case T::WifiDisconnected:
+      if (old.wifiSsid.isEmpty() || !now.wifiSsid.isEmpty()) return false;
+      return r.target_name.empty() || QString::fromStdString(r.target_name) == old.wifiSsid;
+    default: return false;
+  }
+}
+
+inline QVariantList toVariantList(const std::vector<AutomationRule>& rules) {
+  QVariantList out;
+  for (const auto& r : rules) {
+    QVariantList stepList;
+    for (const auto& s : r.steps) {
+      stepList << QVariantMap{{"kind", int(s.kind)},
+                              {"value", QString::fromStdString(s.value)},
+                              {"args", QString::fromStdString(s.args)},
+                              {"wait", s.wait_for_exit},
+                              {"silent", s.silent}};
+    }
+    out << QVariantMap{{"id", QString::fromStdString(r.id)},
+                       {"name", QString::fromStdString(r.name)},
+                       {"enabled", r.enabled},
+                       {"trigger", int(r.trigger)},
+                       {"battery_pct", r.battery_pct},
+                       {"time_start", QString::fromStdString(r.time_start)},
+                       {"time_end", QString::fromStdString(r.time_end)},
+                       {"periodic_minutes", r.periodic_minutes},
+                       {"inactivity_minutes", r.inactivity_minutes},
+                       {"target_name", QString::fromStdString(r.target_name)},
+                       {"trigger_mode", int(r.trigger_mode)},
+                       {"steps", stepList}};
+  }
+  return out;
+}
+
+inline std::vector<AutomationRule> fromVariantList(const QVariantList& list) {
+  std::vector<AutomationRule> out;
+  for (const auto& item : list) {
+    const auto m = item.toMap();
+    AutomationRule r;
+    r.id = m.value("id").toString().toStdString();
+    r.name = m.value("name").toString().toStdString();
+    r.enabled = m.value("enabled", true).toBool();
+    const int trig = m.value("trigger").toInt();
+    if (trig < 0 || trig > int(AutomationTriggerKind::UserInactivity)) continue;
+    r.trigger = AutomationTriggerKind(trig);
+    r.battery_pct = m.value("battery_pct", 20).toInt();
+    r.time_start = m.value("time_start").toString().toStdString();
+    r.time_end = m.value("time_end").toString().toStdString();
+    r.periodic_minutes = m.value("periodic_minutes", 30).toInt();
+    r.inactivity_minutes = m.value("inactivity_minutes", 10).toInt();
+    r.target_name = m.value("target_name").toString().toStdString();
+    r.trigger_mode = llt::PowerMode(m.value("trigger_mode", int(llt::PowerMode::Balanced)).toInt());
+    for (const auto& stVar : m.value("steps").toList()) {
+      const auto sm = stVar.toMap();
+      const int kind = sm.value("kind").toInt();
+      if (kind < 0 || kind > int(AutomationActionKind::Delay)) continue;
+      AutomationStep st;
+      st.kind = AutomationActionKind(kind);
+      st.value = sm.value("value").toString().toStdString();
+      st.args = sm.value("args").toString().toStdString();
+      st.wait_for_exit = sm.value("wait", false).toBool();
+      st.silent = sm.value("silent", true).toBool();
+      r.steps.push_back(std::move(st));
+    }
+    if (llt::validate_automation_rule(r).has_value()) out.push_back(std::move(r));
+  }
+  return out;
+}
+
+inline bool selfTest() {
+  Sample ac{true, false, 30, 1, QTime(21, 59), llt::PowerMode::Balanced, true, false, "Home", false, QSet<QString>{}};
+  Sample dc{false, false, 20, 2, QTime(22, 0), llt::PowerMode::Performance, false, true, "", true, QSet<QString>{"game"}};
+  AutomationRule r;
+  r.id = "t1"; r.name = "Test"; r.enabled = true;
+  r.trigger = AutomationTriggerKind::AcDisconnected;
+  r.steps = {{AutomationActionKind::PowerMode, "quiet", "", false, true}};
+  if (!matches(r, ac, dc) || matches(r, dc, dc)) return false;
+  r.trigger = AutomationTriggerKind::BatteryBelow; r.battery_pct = 20;
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::ExternalDisplayConnected;
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::GameStarted;
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::LidClosed;
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::WifiDisconnected; r.target_name = "Home";
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::TimeRange; r.time_start = "22:00"; r.time_end = "06:00";
+  if (!matches(r, ac, dc)) return false;
+  r.trigger = AutomationTriggerKind::HybridModeDisabled;
+  if (!matches(r, ac, dc)) return false;
+  const auto round = fromVariantList(toVariantList({r}));
+  return round.size() == 1 && round[0].id == "t1" && round[0].steps.size() == 1;
+}
+
+class Panel final : public QObject {
+  QSettings& settings;
+  QWidget* ownerWindow;
+  QMenu* quickMenu;
+  bool testMode;
+  ui::Card header;
+  ui::Toggle* master;
+  QVBoxLayout* autoCards;
+  QVBoxLayout* quickCards;
+  std::vector<AutomationRule> rules;
+  std::optional<Sample> previous;
+  QProcess process;
+  struct Job { QString name; std::vector<AutomationStep> steps; };
+  QList<Job> queue;
+  std::optional<llt::PowerMode> pendingMode;
+  std::function<void(const QString&, bool)> onStatus;
+
+  void persist() {
+    settings.setValue("automation/rulesV2", toVariantList(rules));
+    settings.sync();
+    if (!testMode) {
+      const auto res = llt::save_automation_rules(rules, llt::automation_rules_path());
+      if (!res && onStatus) onStatus("规则文件保存失败 · " + QString::fromStdString(res.error()), true);
+    }
+    populate();
+  }
+
+  void notifyUser(const QString& title, const QString& body) {
+    if (!settings.value("notifications/automation", true).toBool()) return;
+    if (auto* tray = ownerWindow->findChild<QSystemTrayIcon*>())
+      if (QSystemTrayIcon::supportsMessages()) tray->showMessage(title, body);
+  }
+
+  static void killUserProcesses(const QString& matchName, const std::vector<llt::GpuProcessBlocker>& blockers, bool gpuMode) {
+    if (!getuid() || getuid() != geteuid()) return;
+    const auto ownUid = QByteArray::number(getuid());
+    auto tryKill = [&](int pid, const QString& comm) {
+      if (pid <= 1 || pid == getpid() || pid == getppid() || isProtectedProcessName(comm)) return;
+      if (!gpuMode && comm != matchName) return;
+      const QString base = "/proc/" + QString::number(pid);
+      QFile status(base + "/status");
+      if (!status.open(QIODevice::ReadOnly)) return;
+      bool same = false;
+      for (const auto& line : status.readAll().split('\n'))
+        if (line.startsWith("Uid:")) same = line.simplified() == "Uid: " + ownUid + " " + ownUid + " " + ownUid + " " + ownUid;
+      if (!same) return;
+      if (readValue(base + "/comm") != comm.toUtf8()) return;
+      const auto exe = QFileInfo(base + "/exe").canonicalFilePath();
+      if (exe.isEmpty() || isProtectedProcessName(QFileInfo(exe).fileName())) return;
+      ::kill(pid, SIGTERM);
+    };
+    if (gpuMode) {
+      for (const auto& b : blockers) tryKill(b.pid, QString::fromStdString(b.name));
+    } else {
+      QDir proc(qEnvironmentVariable("LLT_PROC_ROOT", "/proc"));
+      for (const auto& pidDir : proc.entryList({"[0-9]*"}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted))
+        tryKill(pidDir.toInt(), QString::fromUtf8(readValue(proc.filePath(pidDir + "/comm"))));
+    }
+  }
+
+  QString findKscreenModeId(const QString& wantRes, int wantHz) const {
+    const auto doctor = QStandardPaths::findExecutable("kscreen-doctor");
+    if (doctor.isEmpty()) return {};
+    QProcess p;
+    p.start(doctor, {"-j"});
+    if (!p.waitForFinished(3000)) return {};
+    const auto outputs = QJsonDocument::fromJson(p.readAllStandardOutput()).object()["outputs"].toArray();
+    for (const auto& item : outputs) {
+      const auto o = item.toObject();
+      if (!o["connected"].toBool() || !o["enabled"].toBool()) continue;
+      const auto name = o["name"].toString();
+      const auto modes = o["modes"].toArray();
+      QString bestId;
+      double bestDelta = 1e9;
+      for (const auto& mv : modes) {
+        const auto m = mv.toObject();
+        const auto sz = m["size"].toObject();
+        const QString res = QString("%1x%2").arg(sz["width"].toInt()).arg(sz["height"].toInt());
+        const double hz = m["refreshRate"].toDouble();
+        const auto id = m["id"].toVariant().toString();
+        if (id.isEmpty() || id.contains('.')) continue;
+        if (!wantRes.isEmpty() && res == wantRes) {
+          if (wantHz <= 0) return name + ":" + id;
+          const double d = qAbs(hz - wantHz);
+          if (d < bestDelta) { bestDelta = d; bestId = name + ":" + id; }
+        } else if (wantRes.isEmpty() && wantHz > 0) {
+          const double d = qAbs(hz - wantHz);
+          if (d < 1.5 && d < bestDelta) { bestDelta = d; bestId = name + ":" + id; }
+        }
+      }
+      if (!bestId.isEmpty()) return bestId;
+    }
+    return {};
+  }
+
+  void runNext(const QString& error = {}) {
+    if (queue.isEmpty()) return;
+    auto& job = queue.front();
+    if (job.steps.empty() || !error.isEmpty()) {
+      const QString msg = job.name + (error.isEmpty() ? " · 已执行" : " · " + error);
+      header.hint(msg);
+      if (onStatus) onStatus(msg, !error.isEmpty());
+      queue.removeFirst();
+      if (!queue.isEmpty()) runNext();
+      return;
+    }
+    const auto s = job.steps.front();
+    job.steps.erase(job.steps.begin());
+    header.hint(job.name + " · " + stepSummary(s));
+
+    auto runTool = [this](const QString& tool, const QStringList& args) -> bool {
+      const auto bin = QStandardPaths::findExecutable(tool);
+      if (bin.isEmpty()) {
+        runNext("未安装 " + tool);
+        return false;
+      }
+      process.start(bin, args);
+      return true;
+    };
+
+    using A = AutomationActionKind;
+    const QString val = QString::fromStdString(s.value);
+    const QString argsStr = QString::fromStdString(s.args);
+    switch (s.kind) {
+      case A::Delay:
+        QTimer::singleShot(std::clamp(val.toInt(), 1, 3600) * 1000, this, [this] { runNext(); });
+        return;
+      case A::ShowApp:
+        ownerWindow->showNormal();
+        ownerWindow->raise();
+        ownerWindow->activateWindow();
+        QTimer::singleShot(0, this, [this] { runNext(); });
+        return;
+      case A::Notification:
+        notifyUser(job.name, val);
+        QTimer::singleShot(0, this, [this] { runNext(); });
+        return;
+      case A::OvernightCharge:
+        settings.setValue("power/night", val == "on");
+        QTimer::singleShot(0, this, [this] { runNext(); });
+        return;
+      case A::CloseApp:
+        killUserProcesses(val, {}, false);
+        QTimer::singleShot(0, this, [this] { runNext(); });
+        return;
+      case A::DeactivateGpuKillApps:
+        killUserProcesses({}, llt::LegionController{}.get_snapshot().gpu.blockers, true);
+        QTimer::singleShot(0, this, [this] { runNext(); });
+        return;
+      case A::PowerMode:
+        pendingMode = llt::parse_power_mode(s.value);
+        runTool("llt", {"mode", val});
+        return;
+      case A::FanMaxSpeed:
+        runTool("llt", val == "on" ? QStringList{"mode", "extreme"} : QStringList{"mode", "balanced"});
+        return;
+      case A::ConservationMode:
+        runTool("llt", {"battery", "conservation", val});
+        return;
+      case A::RapidCharge:
+        runTool("llt", {"battery", "rapid-charge", val});
+        return;
+      case A::KbdPreset:
+        runTool("llt", {"kbd", val});
+        return;
+      case A::KbdBrightness:
+        runTool("llt", {"kbd", val});
+        return;
+      case A::KbdRgbZones: {
+        auto parts = val.split(',', Qt::SkipEmptyParts);
+        for (auto& p : parts) p.remove('#');
+        if (parts.size() != 4) return runNext("RGB 参数无效");
+        QStringList args{"kbd", "rgb"};
+        args.append(parts);
+        runTool("llt", args);
+        return;
+      }
+      case A::Overdrive:
+        runTool("llt", {"set", "overdrive", val});
+        return;
+      case A::HybridMode:
+        runTool("llt", {"gpu", "hybrid", val});
+        return;
+      case A::FnLock:
+        runTool("llt", {"set", "fn-lock", val});
+        return;
+      case A::TouchpadLock:
+        runTool("llt", {"set", "touchpad", val});
+        return;
+      case A::CameraPower:
+        runTool("llt", {"set", "camera", val});
+        return;
+      case A::UsbCharging:
+        runTool("llt", {"set", "usb-charging", val});
+        return;
+      case A::PowerLed:
+        runTool("llt", {"power-led", val == "on" ? "1" : "0"});
+        return;
+      case A::DisplayBrightness:
+        runTool("brightnessctl", {"--class=backlight", "set", QString::number(qBound(1, val.toInt(), 100)) + "%"});
+        return;
+      case A::DisplayTurnOff:
+        runTool("kscreen-doctor", {"--dpms", "off"});
+        return;
+      case A::DisplayTurnOn:
+        runTool("kscreen-doctor", {"--dpms", "on"});
+        return;
+      case A::DisplayHdr: {
+        const auto doctor = QStandardPaths::findExecutable("kscreen-doctor");
+        if (doctor.isEmpty()) return runNext("未安装 kscreen-doctor");
+        QString outName;
+        QProcess probe; probe.start(doctor, {"-j"});
+        if (probe.waitForFinished(3000)) {
+          for (const auto& it : QJsonDocument::fromJson(probe.readAllStandardOutput()).object()["outputs"].toArray()) {
+            const auto o = it.toObject();
+            if (o["connected"].toBool() && o["enabled"].toBool()) { outName = o["name"].toString(); break; }
+          }
+        }
+        if (outName.isEmpty()) return runNext("未找到活动显示器");
+        process.start(doctor, {QString("output.%1.hdr.%2").arg(outName, val == "on" ? "enable" : "disable")});
+        return;
+      }
+      case A::DisplayRefreshRate:
+      case A::DisplayResolution: {
+        const auto target = s.kind == A::DisplayRefreshRate
+                                ? findKscreenModeId({}, val.toInt())
+                                : findKscreenModeId(val, 0);
+        if (target.isEmpty()) return runNext("未找到匹配的显示模式");
+        runTool("kscreen-doctor", {QString("output.%1.mode.%2").arg(target.section(':', 0, 0), target.section(':', 1))});
+        return;
+      }
+      case A::SpeakerMute:
+        runTool("wpctl", {"set-mute", "@DEFAULT_AUDIO_SINK@", val == "on" ? "1" : "0"});
+        return;
+      case A::SpeakerVolume:
+        runTool("wpctl", {"set-volume", "@DEFAULT_AUDIO_SINK@", QString::number(qBound(0, val.toInt(), 100)) + "%"});
+        return;
+      case A::MicrophoneMute:
+        runTool("wpctl", {"set-mute", "@DEFAULT_AUDIO_SOURCE@", val == "on" ? "1" : "0"});
+        return;
+      case A::Wifi:
+        runTool("nmcli", {"radio", "wifi", val});
+        return;
+      case A::AirplaneMode:
+        runTool("nmcli", {"radio", "all", val == "on" ? "off" : "on"});
+        return;
+      case A::PlaySound: {
+        if (!QFileInfo::exists(val)) return runNext("音频文件不存在");
+        const auto player = !QStandardPaths::findExecutable("pw-play").isEmpty() ? "pw-play"
+                            : !QStandardPaths::findExecutable("paplay").isEmpty() ? "paplay" : "aplay";
+        runTool(player, {val});
+        return;
+      }
+      case A::RunScript: {
+        if (!QFileInfo(val).isExecutable()) return runNext("脚本不可执行");
+        const auto argv = QProcess::splitCommand(argsStr);
+        if (s.wait_for_exit) {
+          process.start(val, argv);
+        } else {
+          if (!QProcess::startDetached(val, argv)) return runNext("启动脚本失败");
+          QTimer::singleShot(0, this, [this] { runNext(); });
+        }
+        return;
+      }
+      case A::Macro: {
+        if (auto* act = ownerWindow->findChild<QAction*>("llt-macro-" + val)) {
+          act->trigger();
+          QTimer::singleShot(0, this, [this] { runNext(); });
+        } else {
+          runNext("未找到宏 " + val + "（请在宏页面确认已保存）");
+        }
+        return;
+      }
+    }
+    runNext("未知动作");
+  }
+
+  void runRule(const AutomationRule& r) {
+    queue.append(Job{QString::fromStdString(r.name), r.steps});
+    if (queue.size() == 1) runNext();
+  }
+
+  void clearLayout(QVBoxLayout* lay) {
+    while (auto* item = lay->takeAt(0)) {
+      if (item->widget()) item->widget()->deleteLater();
+      delete item;
+    }
+  }
+
+  void populate() {
+    if (quickMenu) quickMenu->clear();
+    clearLayout(autoCards);
+    clearLayout(quickCards);
+    int autoCount = 0, quickCount = 0;
+
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+      const auto& r = rules[i];
+      const bool isManual = r.trigger == AutomationTriggerKind::Manual;
+      QVBoxLayout* target = isManual ? quickCards : autoCards;
+      if (isManual) ++quickCount; else ++autoCount;
+      if (isManual && quickMenu)
+        quickMenu->addAction(QString::fromStdString(r.name).replace('&', "&&"), this, [this, r] { runRule(r); });
+
+      QString detail = QString("%1 个步骤").arg(r.steps.size());
+      if (!isManual) {
+        detail += "  ·  " + triggerLabel(r.trigger);
+        if (r.trigger == AutomationTriggerKind::BatteryBelow || r.trigger == AutomationTriggerKind::BatteryAbove)
+          detail += QString(" %1%").arg(r.battery_pct);
+        if (r.trigger == AutomationTriggerKind::Time) detail += " " + QString::fromStdString(r.time_start);
+        if (r.trigger == AutomationTriggerKind::TimeRange)
+          detail += QString(" %1 – %2").arg(QString::fromStdString(r.time_start), QString::fromStdString(r.time_end));
+        if (r.trigger == AutomationTriggerKind::Periodic) detail += QString("（每 %1 分钟）").arg(r.periodic_minutes);
+        if (!r.target_name.empty()) detail += " · " + QString::fromStdString(r.target_name);
+        if (!r.enabled) detail += "  ·  已停用";
+      }
+      ui::Card card(target, QString::fromStdString(r.name), detail);
+      card.icon(isManual ? 26 : 25);
+      card.box->setMinimumHeight(74);
+      auto* grip = new ui::Glyph(24);
+      grip->setToolTip("顺序控制请展开后使用上移/下移");
+      card.row->addWidget(grip);
+      auto* expand = card.add(new QToolButton);
+      expand->setArrowType(Qt::DownArrow);
+      expand->setCheckable(true);
+      expand->setFixedSize(32, 32);
+      expand->setAccessibleName("展开操作");
+
+      auto* drawer = new QFrame;
+      drawer->setObjectName("card");
+      drawer->hide();
+      auto* dl = new QHBoxLayout(drawer);
+      dl->setContentsMargins(16, 10, 16, 10);
+      QStringList seq;
+      for (const auto& s : r.steps) seq << stepSummary(s);
+      auto* summary = ui::label(seq.join("  →  "), "sub");
+      summary->setWordWrap(true);
+      dl->addWidget(summary, 1);
+
+      auto addBtn = [&](const QString& txt, auto fn, const char* id = nullptr) {
+        auto* b = new QPushButton(txt);
+        if (id) b->setObjectName(id);
+        dl->addWidget(b);
+        QObject::connect(b, &QPushButton::clicked, drawer, fn);
+        return b;
+      };
+      if (!isManual) {
+        addBtn(r.enabled ? "停用" : "启用", [this, i] {
+          rules[i].enabled = !rules[i].enabled;
+          persist();
+        });
+      }
+      addBtn("上移", [this, i] {
+        if (i == 0) return;
+        std::swap(rules[i], rules[i - 1]);
+        persist();
+      })->setEnabled(i > 0);
+      addBtn("下移", [this, i] {
+        if (i + 1 >= rules.size()) return;
+        std::swap(rules[i], rules[i + 1]);
+        persist();
+      })->setEnabled(i + 1 < rules.size());
+      addBtn("运行", [this, r] { runRule(r); });
+      addBtn("编辑", [this, i] { editRule(int(i), false); });
+      addBtn("复制", [this, i] {
+        auto copy = rules[i];
+        copy.id = QUuid::createUuid().toString(QUuid::Id128).toStdString();
+        copy.name += " · 副本";
+        copy.enabled = false;
+        rules.insert(rules.begin() + int(i) + 1, std::move(copy));
+        persist();
+      });
+      addBtn("删除", [this, i] {
+        rules.erase(rules.begin() + int(i));
+        persist();
+      }, "danger");
+      target->addWidget(drawer);
+      QObject::connect(expand, &QToolButton::toggled, drawer, [drawer, expand](bool open) {
+        drawer->setVisible(open);
+        expand->setArrowType(open ? Qt::UpArrow : Qt::DownArrow);
+      });
+    }
+    if (!autoCount) autoCards->addWidget(ui::label("暂无自动操作。点击右下角「添加新操作」创建规则。", "sub"));
+    if (!quickCount) quickCards->addWidget(ui::label("暂无快捷操作。创建后可从此处或系统托盘一键执行。", "sub"));
+    if (quickMenu) quickMenu->menuAction()->setVisible(quickCount > 0);
+  }
+
+  void editRule(int index, bool defaultManual) {
+    AutomationRule r = index >= 0 ? rules[index] : AutomationRule{};
+    if (index < 0) {
+      r.id = QUuid::createUuid().toString(QUuid::Id128).toStdString();
+      r.trigger = defaultManual ? AutomationTriggerKind::Manual : AutomationTriggerKind::AcConnected;
+      r.time_start = "09:00";
+      r.time_end = "18:00";
+    }
+    QDialog dlg(ownerWindow);
+    dlg.setWindowTitle(index < 0 ? "添加操作" : "编辑操作");
+    dlg.resize(580, 560);
+    auto* form = new QFormLayout(&dlg);
+    auto* nameEdit = new QLineEdit(QString::fromStdString(r.name));
+    nameEdit->setMaxLength(64);
+    nameEdit->setPlaceholderText("例如：插电进入性能模式");
+    form->addRow("名称", nameEdit);
+    auto* enBox = new QCheckBox("启用自动触发");
+    enBox->setChecked(r.enabled);
+    form->addRow(enBox);
+    auto* trig = new QComboBox;
+    for (int i = 0; i <= int(AutomationTriggerKind::UserInactivity); ++i)
+      trig->addItem(triggerLabel(AutomationTriggerKind(i)), i);
+    trig->setCurrentIndex(int(r.trigger));
+    form->addRow("触发条件", trig);
+
+    auto* batSpin = new QSpinBox; batSpin->setRange(0, 100); batSpin->setSuffix("%"); batSpin->setValue(r.battery_pct);
+    form->addRow("电量阈值", batSpin);
+    auto* tStart = new QTimeEdit(QTime::fromString(QString::fromStdString(r.time_start.empty() ? "09:00" : r.time_start), "HH:mm"));
+    tStart->setDisplayFormat("HH:mm");
+    form->addRow("时间 / 起始", tStart);
+    auto* tEnd = new QTimeEdit(QTime::fromString(QString::fromStdString(r.time_end.empty() ? "18:00" : r.time_end), "HH:mm"));
+    tEnd->setDisplayFormat("HH:mm");
+    form->addRow("结束时间", tEnd);
+    auto* periodSpin = new QSpinBox; periodSpin->setRange(1, 1440); periodSpin->setSuffix(" 分钟"); periodSpin->setValue(r.periodic_minutes);
+    form->addRow("周期间隔", periodSpin);
+    auto* idleSpin = new QSpinBox; idleSpin->setRange(1, 240); idleSpin->setSuffix(" 分钟"); idleSpin->setValue(r.inactivity_minutes);
+    form->addRow("空闲时长", idleSpin);
+    auto* targetEdit = new QLineEdit(QString::fromStdString(r.target_name));
+    targetEdit->setPlaceholderText("进程名或 Wi-Fi SSID");
+    form->addRow("目标名称", targetEdit);
+    auto* modeCombo = new QComboBox; addModes(modeCombo);
+    modeCombo->setCurrentIndex(std::max(0, modeCombo->findData(int(r.trigger_mode))));
+    form->addRow("目标性能模式", modeCombo);
+
+    auto updateTrigRows = [=](int kindInt) {
+      const auto k = AutomationTriggerKind(kindInt);
+      form->setRowVisible(enBox, k != AutomationTriggerKind::Manual);
+      form->setRowVisible(batSpin, k == AutomationTriggerKind::BatteryBelow || k == AutomationTriggerKind::BatteryAbove);
+      form->setRowVisible(tStart, k == AutomationTriggerKind::Time || k == AutomationTriggerKind::TimeRange);
+      form->setRowVisible(tEnd, k == AutomationTriggerKind::TimeRange);
+      form->setRowVisible(periodSpin, k == AutomationTriggerKind::Periodic);
+      form->setRowVisible(idleSpin, k == AutomationTriggerKind::UserInactivity);
+      form->setRowVisible(targetEdit, k == AutomationTriggerKind::ProcessStarted || k == AutomationTriggerKind::ProcessExited ||
+                                          k == AutomationTriggerKind::WifiConnected || k == AutomationTriggerKind::WifiDisconnected);
+      form->setRowVisible(modeCombo, k == AutomationTriggerKind::PowerModeChanged);
+    };
+    QObject::connect(trig, &QComboBox::currentIndexChanged, &dlg, updateTrigRows);
+    updateTrigRows(trig->currentIndex());
+
+    auto* addRow = new QHBoxLayout;
+    auto* actChoice = new QComboBox;
+    for (int i = 0; i <= int(AutomationActionKind::Delay); ++i)
+      actChoice->addItem(actionLabel(AutomationActionKind(i)), i);
+    auto* addBtn = new QPushButton("添加步骤");
+    auto* delBtn = new QPushButton("移除");
+    addRow->addWidget(actChoice, 1);
+    addRow->addWidget(addBtn);
+    addRow->addWidget(delBtn);
+    form->addRow("动作步骤", addRow);
+
+    auto* stepList = new QListWidget;
+    stepList->setDragDropMode(QAbstractItemView::InternalMove);
+    stepList->setToolTip("拖动调整顺序，双击修改参数");
+    form->addRow("执行顺序", stepList);
+
+    auto promptStep = [&](AutomationStep st) -> std::optional<AutomationStep> {
+      using A = AutomationActionKind;
+      bool ok = true;
+      switch (st.kind) {
+        case A::DisplayTurnOff:
+        case A::DisplayTurnOn:
+        case A::DeactivateGpuKillApps:
+        case A::ShowApp:
+          st.value.clear();
+          return st;
+        case A::PowerMode: {
+          const QStringList opts{"quiet", "balanced", "performance", "extreme", "custom"};
+          const QString picked = QInputDialog::getItem(&dlg, "性能模式", "选择目标模式", opts,
+                                                       std::max(0, int(opts.indexOf(QString::fromStdString(st.value)))), false, &ok);
+          if (!ok) return std::nullopt;
+          st.value = picked.toStdString();
+          return st;
+        }
+        case A::KbdPreset: {
+          const QStringList opts{"off", "low", "high"};
+          const QString picked = QInputDialog::getItem(&dlg, "键盘背光预设", "选择预设", opts,
+                                                       std::max(0, int(opts.indexOf(QString::fromStdString(st.value)))), false, &ok);
+          if (!ok) return std::nullopt;
+          st.value = picked.toStdString();
+          return st;
+        }
+        case A::FanMaxSpeed:
+        case A::ConservationMode:
+        case A::RapidCharge:
+        case A::OvernightCharge:
+        case A::DisplayHdr:
+        case A::Overdrive:
+        case A::HybridMode:
+        case A::FnLock:
+        case A::TouchpadLock:
+        case A::CameraPower:
+        case A::UsbCharging:
+        case A::PowerLed:
+        case A::SpeakerMute:
+        case A::MicrophoneMute:
+        case A::Wifi:
+        case A::AirplaneMode: {
+          const QStringList opts{"on", "off"};
+          const QString picked = QInputDialog::getItem(&dlg, actionLabel(st.kind), "状态（on=开启，off=关闭）",
+                                                       opts, st.value == "off" ? 1 : 0, false, &ok);
+          if (!ok) return std::nullopt;
+          st.value = picked.toStdString();
+          return st;
+        }
+        case A::DisplayRefreshRate:
+          st.value = std::to_string(QInputDialog::getInt(&dlg, "屏幕刷新率", "目标 Hz（24–1000）",
+                                                         st.value.empty() ? 60 : std::stoi(st.value), 24, 1000, 1, &ok));
+          return ok ? std::optional{st} : std::nullopt;
+        case A::DisplayBrightness:
+          st.value = std::to_string(QInputDialog::getInt(&dlg, "内置屏幕亮度", "亮度百分比（1–100）",
+                                                         st.value.empty() ? 70 : std::stoi(st.value), 1, 100, 1, &ok));
+          return ok ? std::optional{st} : std::nullopt;
+        case A::KbdBrightness:
+          st.value = std::to_string(QInputDialog::getInt(&dlg, "键盘背光亮度", "数值（0–255）",
+                                                         st.value.empty() ? 2 : std::stoi(st.value), 0, 255, 1, &ok));
+          return ok ? std::optional{st} : std::nullopt;
+        case A::SpeakerVolume:
+          st.value = std::to_string(QInputDialog::getInt(&dlg, "扬声器音量", "音量百分比（0–100）",
+                                                         st.value.empty() ? 50 : std::stoi(st.value), 0, 100, 1, &ok));
+          return ok ? std::optional{st} : std::nullopt;
+        case A::Delay:
+          st.value = std::to_string(QInputDialog::getInt(&dlg, "等待", "秒（1–3600）",
+                                                         st.value.empty() ? 2 : std::stoi(st.value), 1, 3600, 1, &ok));
+          return ok ? std::optional{st} : std::nullopt;
+        case A::DisplayResolution:
+        case A::KbdRgbZones:
+        case A::Macro:
+        case A::CloseApp:
+        case A::Notification:
+        case A::PlaySound: {
+          const QString hint = st.kind == A::DisplayResolution ? "格式：WIDTHxHEIGHT（如 2560x1600）"
+                               : st.kind == A::KbdRgbZones     ? "4 个十六进制颜色，逗号分隔"
+                               : st.kind == A::Macro           ? "宏 ID（如 pad0）"
+                               : st.kind == A::CloseApp        ? "可执行文件名（不含路径）"
+                               : st.kind == A::PlaySound       ? "音频文件绝对路径"
+                                                               : "通知内容";
+          const QString text = QInputDialog::getText(&dlg, actionLabel(st.kind), hint, QLineEdit::Normal,
+                                                     QString::fromStdString(st.value), &ok).trimmed();
+          if (!ok || text.isEmpty()) return std::nullopt;
+          st.value = text.toStdString();
+          return st;
+        }
+        case A::RunScript: {
+          const QString path = QInputDialog::getText(&dlg, "运行脚本/程序", "可执行文件绝对路径",
+                                                     QLineEdit::Normal, QString::fromStdString(st.value), &ok).trimmed();
+          if (!ok || path.isEmpty()) return std::nullopt;
+          const QString argv = QInputDialog::getText(&dlg, "脚本参数", "可选参数（空格分隔，不使用 shell）",
+                                                     QLineEdit::Normal, QString::fromStdString(st.args), &ok).trimmed();
+          if (!ok) return std::nullopt;
+          st.value = path.toStdString();
+          st.args = argv.toStdString();
+          return st;
+        }
+      }
+      return std::nullopt;
+    };
+
+    auto pushItem = [&](const AutomationStep& st, QListWidgetItem* existing = nullptr) {
+      auto* item = existing ? existing : new QListWidgetItem(stepList);
+      item->setText(stepSummary(st));
+      item->setData(Qt::UserRole, QVariantMap{{"kind", int(st.kind)},
+                                              {"value", QString::fromStdString(st.value)},
+                                              {"args", QString::fromStdString(st.args)},
+                                              {"wait", st.wait_for_exit},
+                                              {"silent", st.silent}});
+    };
+    for (const auto& s : r.steps) pushItem(s);
+
+    QObject::connect(addBtn, &QPushButton::clicked, &dlg, [&] {
+      const auto k = AutomationActionKind(actChoice->currentData().toInt());
+      AutomationStep st; st.kind = k; st.value = defaultStepValue(k).toStdString();
+      if (auto chosen = promptStep(st)) pushItem(*chosen);
+    });
+    QObject::connect(stepList, &QListWidget::itemDoubleClicked, &dlg, [&](QListWidgetItem* item) {
+      const auto m = item->data(Qt::UserRole).toMap();
+      AutomationStep st{AutomationActionKind(m["kind"].toInt()), m["value"].toString().toStdString(),
+                        m["args"].toString().toStdString(), m["wait"].toBool(), m["silent"].toBool()};
+      if (auto chosen = promptStep(st)) pushItem(*chosen, item);
+    });
+    QObject::connect(delBtn, &QPushButton::clicked, &dlg, [&] { delete stepList->takeItem(stepList->currentRow()); });
+
+    auto* errLbl = ui::label("", "sub");
+    errLbl->setStyleSheet("color:#ef7d7d;");
+    errLbl->setWordWrap(true);
+    form->addRow(errLbl);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&] {
+      AutomationRule next;
+      next.id = r.id;
+      next.name = nameEdit->text().trimmed().toStdString();
+      next.enabled = enBox->isChecked();
+      next.trigger = AutomationTriggerKind(trig->currentIndex());
+      next.battery_pct = batSpin->value();
+      next.time_start = tStart->time().toString("HH:mm").toStdString();
+      next.time_end = tEnd->time().toString("HH:mm").toStdString();
+      next.periodic_minutes = periodSpin->value();
+      next.inactivity_minutes = idleSpin->value();
+      next.target_name = targetEdit->text().trimmed().toStdString();
+      next.trigger_mode = llt::PowerMode(modeCombo->currentData().toInt());
+      for (int i = 0; i < stepList->count(); ++i) {
+        const auto m = stepList->item(i)->data(Qt::UserRole).toMap();
+        next.steps.push_back({AutomationActionKind(m["kind"].toInt()),
+                              m["value"].toString().toStdString(),
+                              m["args"].toString().toStdString(),
+                              m["wait"].toBool(), m["silent"].toBool()});
+      }
+      if (auto ok = llt::validate_automation_rule(next); !ok) {
+        errLbl->setText(QString::fromStdString(ok.error()));
+        return;
+      }
+      if (index < 0) rules.push_back(std::move(next));
+      else rules[index] = std::move(next);
+      dlg.accept();
+      persist();
+    });
+    dlg.exec();
+  }
+
+ public:
+  Panel(QVBoxLayout* v, QSettings& prefs, QWidget* win, QMenu* menu, bool test,
+        std::function<void(const QString&, bool)> statusCb)
+      : QObject(v), settings(prefs), ownerWindow(win), quickMenu(menu ? menu->addMenu("快捷操作") : nullptr),
+        testMode(test), header(v, "启用", "自动操作需要 Lenovo Legion Toolkit 保持运行。"),
+        master(header.add(new ui::Toggle("自动操作"))), autoCards(ui::column(nullptr, 8)),
+        quickCards(ui::column(nullptr, 8)), onStatus(std::move(statusCb)) {
+    master->setChecked(settings.value("automation/enabled", true).toBool());
+    header.icon(25);
+    connect(master, &QCheckBox::toggled, this, [this](bool on) { settings.setValue("automation/enabled", on); });
+
+    v->addSpacing(6);
+    v->addLayout(autoCards);
+    auto* addAuto = new QPushButton("添加新操作");
+    addAuto->setObjectName("primary");
+    addAuto->setMinimumWidth(134);
+    v->addWidget(addAuto, 0, Qt::AlignRight);
+    connect(addAuto, &QPushButton::clicked, this, [this] { editRule(-1, false); });
+
+    v->addWidget(ui::label("快捷操作", "group"));
+    v->addWidget(ui::label("可从这里或系统托盘菜单手动运行下列操作。", "sub"));
+    v->addLayout(quickCards);
+    auto* quickBtnRow = new QHBoxLayout;
+    quickBtnRow->setSpacing(8);
+    auto* expBtn = new QPushButton("导出 rules.ini");
+    auto* impBtn = new QPushButton("导入 rules.ini");
+    auto* addQuick = new QPushButton("添加新操作");
+    addQuick->setObjectName("primary");
+    addQuick->setMinimumWidth(134);
+    quickBtnRow->addWidget(expBtn);
+    quickBtnRow->addWidget(impBtn);
+    quickBtnRow->addStretch();
+    quickBtnRow->addWidget(addQuick);
+    v->addLayout(quickBtnRow);
+    connect(addQuick, &QPushButton::clicked, this, [this] { editRule(-1, true); });
+
+    // Load rules: prefer rulesV2, fallback to rules.ini on disk.
+    rules = fromVariantList(settings.value("automation/rulesV2").toList());
+    if (rules.empty() && !testMode) rules = llt::load_automation_rules();
+    populate();
+
+    connect(expBtn, &QPushButton::clicked, this, [this] {
+      const auto path = QFileDialog::getSaveFileName(ownerWindow, "导出自动化规则", "rules.ini", "INI (*.ini)");
+      if (path.isEmpty()) return;
+      if (auto ok = llt::save_automation_rules(rules, path.toStdString()); !ok)
+        header.hint("导出失败 · " + QString::fromStdString(ok.error()));
+      else
+        header.hint("已导出 " + QString::number(rules.size()) + " 条规则");
+    });
+    connect(impBtn, &QPushButton::clicked, this, [this] {
+      const auto path = QFileDialog::getOpenFileName(ownerWindow, "导入自动化规则", {}, "INI (*.ini)");
+      if (path.isEmpty()) return;
+      QFile f(path);
+      if (!f.open(QIODevice::ReadOnly)) return;
+      const auto parsed = llt::parse_automation_rules_ini(f.readAll().toStdString());
+      if (!parsed) { header.hint("导入失败 · " + QString::fromStdString(parsed.error())); return; }
+      rules = *parsed;
+      persist();
+      header.hint("已导入 " + QString::number(rules.size()) + " 条规则");
+    });
+
+    if (!testMode) {
+      auto* locked = new QAction(this);
+      locked->setCheckable(true);
+      connect(locked, &QAction::toggled, this, [this](bool val) {
+        dispatch(val ? AutomationTriggerKind::SessionLocked : AutomationTriggerKind::SessionUnlocked);
+      });
+      QDBusConnection::sessionBus().connect("org.freedesktop.ScreenSaver", "/ScreenSaver",
+          "org.freedesktop.ScreenSaver", "ActiveChanged", locked, SLOT(setChecked(bool)));
+      auto* sleeping = new QAction(this);
+      sleeping->setCheckable(true);
+      connect(sleeping, &QAction::toggled, this, [this](bool val) {
+        if (!val) dispatch(AutomationTriggerKind::Resume);
+      });
+      QDBusConnection::systemBus().connect("org.freedesktop.login1", "/org/freedesktop/login1",
+          "org.freedesktop.login1.Manager", "PrepareForSleep", sleeping, SLOT(setChecked(bool)));
+    }
+    connect(&process, &QProcess::finished, this, [this](int rc, QProcess::ExitStatus st) {
+      const auto err = QString::fromUtf8(process.readAllStandardError()).trimmed();
+      if (!rc && st == QProcess::NormalExit) runNext();
+      else { pendingMode.reset(); runNext(err.isEmpty() ? QString("动作失败") : err); }
+    });
+    connect(&process, &QProcess::errorOccurred, this, [this](auto e) {
+      if (e == QProcess::FailedToStart) { pendingMode.reset(); runNext(process.errorString()); }
+    });
+  }
+
+  void dispatch(AutomationTriggerKind kind) {
+    if (!master->isChecked()) return;
+    for (const auto& r : rules)
+      if (r.enabled && r.trigger == kind) runRule(r);
+  }
+
+  void sample(const llt::SystemSnapshot& s) {
+    if (testMode) return;
+    Sample cur;
+    cur.ac = s.battery.ac_online;
+    cur.battery = s.battery.capacity_pct;
+    cur.screens = int(QGuiApplication::screens().size());
+    const auto now = QTime::currentTime();
+    cur.clock = QTime(now.hour(), now.minute());
+    cur.mode = s.power_mode;
+    cur.hybrid = s.gpu.hybrid_mode;
+
+    // Lid state if exposed by ACPI
+    QDir lids("/proc/acpi/button/lid");
+    for (const auto& d : lids.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+      const auto st = readValue(lids.filePath(d + "/state"));
+      if (st.contains("closed")) { cur.lidClosed = true; break; }
+      if (st.contains("open")) { cur.lidClosed = false; break; }
+    }
+
+    // Game detection (configured in Settings > App Behavior)
+    const int detMode = settings.value("gameDetection/mode", 1).toInt();
+    if (detMode == 1) cur.gameActive = !s.gpu.blockers.empty();
+
+    if (pendingMode && cur.mode == *pendingMode) {
+      if (previous) previous->mode = cur.mode;
+      pendingMode.reset();
+    } else if (process.state() == QProcess::NotRunning) {
+      pendingMode.reset();
+    }
+
+    bool needProc = false;
+    bool needWifi = false;
+    for (const auto& r : rules) {
+      if (!r.enabled) continue;
+      if (r.trigger == AutomationTriggerKind::ProcessStarted || r.trigger == AutomationTriggerKind::ProcessExited ||
+          ((r.trigger == AutomationTriggerKind::GameStarted || r.trigger == AutomationTriggerKind::GameStopped) && detMode == 2))
+        needProc = true;
+      if (r.trigger == AutomationTriggerKind::WifiConnected || r.trigger == AutomationTriggerKind::WifiDisconnected)
+        needWifi = true;
+    }
+    if (needProc) {
+      QDir proc(qEnvironmentVariable("LLT_PROC_ROOT", "/proc"));
+      cur.processes.emplace();
+      const auto gameList = settings.value("gameDetection/processes").toStringList();
+      for (const auto& pid : proc.entryList({"[0-9]*"}, QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted)) {
+        const auto target = QFile::symLinkTarget(proc.filePath(pid + "/exe"));
+        if (!target.isEmpty()) {
+          const auto fn = QFileInfo(target).fileName();
+          cur.processes->insert(fn);
+          if (detMode == 2 && gameList.contains(fn, Qt::CaseInsensitive)) cur.gameActive = true;
+        }
+      }
+    }
+    if (needWifi) {
+      const auto nmcli = QStandardPaths::findExecutable("nmcli");
+      if (!nmcli.isEmpty()) {
+        QProcess p;
+        p.start(nmcli, {"-t", "-f", "active,ssid", "dev", "wifi"});
+        if (p.waitForFinished(1000)) {
+          for (const auto& line : p.readAllStandardOutput().split('\n'))
+            if (line.startsWith("yes:")) { cur.wifiSsid = QString::fromUtf8(line.mid(4)).trimmed(); break; }
+        }
+      }
+    }
+    if (master->isChecked()) {
+      for (const auto& r : rules)
+        if (r.enabled && matches(r, previous, cur)) runRule(r);
+    }
+    previous = std::move(cur);
+  }
+};
+}  // namespace automation_v2
+
 class Window final : public QWidget {
   QSettings settings;
   QVBoxLayout* homePower = nullptr;
@@ -364,7 +1447,7 @@ class Window final : public QWidget {
     int index = pages->count();
     auto* button = new RailButton(index);
     button->setToolTip(name);
-    button->setFixedSize(76, 68);
+    button->setFixedSize(78, 66);
     button->setIconSize({24, 24});
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     button->setText(name);
@@ -714,13 +1797,36 @@ class Window final : public QWidget {
           [sw](auto& c, bool on) { return c.set_hardware_switch(sw, on); });
     };
     hw(power, "关机 USB 供电", HardwareSwitch::UsbCharging, &HardwareSwitchesState::usb_charging);
-    Card graphics(gpu, "显卡工作模式"), chips(gpu, "图形设备"), blockers(gpu, "独显占用进程");
-    graphics.icon(10); chips.icon(11); blockers.icon(16);
+    Card graphics(gpu, "显卡工作模式");
+    graphics.icon(10);
     auto* gpuMode = graphics.add(new QComboBox);
     gpuMode->setMinimumWidth(154);
     gpuMode->setMinimumHeight(43);
     gpuMode->addItems({"混合模式", "独显直连"});
     gpuMode->setPlaceholderText("只读");
+    auto* gpuInfo = graphics.add(new QPushButton);
+    gpuInfo->setFixedSize(43, 43);
+    gpuInfo->setIcon(symbol(99, palette().color(QPalette::WindowText)));
+    gpuInfo->setIconSize({20, 20});
+    gpuInfo->setToolTip("查看显卡设备与模式说明");
+    gpuInfo->setAccessibleName("显卡工作模式详情");
+    connect(gpuInfo, &QPushButton::clicked, this, [this] {
+      QStringList lines;
+      lines << "当前摘要：" + str(snapshot.gpu.mode_summary);
+      if (!snapshot.gpu.devices.empty()) {
+        lines << "\n图形设备：";
+        for (const auto& d : snapshot.gpu.devices)
+          lines << QString("• %1  %2  %3  [%4 / %5]")
+                       .arg(str(d.vendor_name), str(d.slot), str(d.driver_model),
+                            str(d.runtime_status), str(d.power_state));
+      }
+      if (!snapshot.gpu.blockers.empty()) {
+        lines << "\n占用独显进程：";
+        for (const auto& b : snapshot.gpu.blockers)
+          lines << QString("• %1 (PID %2)").arg(str(b.name)).arg(b.pid);
+      }
+      QMessageBox::information(this, "显卡工作模式", lines.join('\n'));
+    });
     connect(gpuMode, &QComboBox::activated, this, [this, gpuMode](int i) {
       const auto current = snapshot.gpu.hybrid_mode;
       if (!current || *current == (i == 0)) return;
@@ -734,13 +1840,7 @@ class Window final : public QWidget {
       const auto& g = s.gpu;
       gpuMode->setEnabled(g.hybrid_mode.has_value());
       gpuMode->setCurrentIndex(!g.hybrid_mode ? -1 : *g.hybrid_mode ? 0 : 1);
-      QStringList devices, tasks;
-      graphics.hint(g.hybrid_mode ? "切换显卡工作模式可能需要重启。" : str(g.mode_summary));
-      for (const auto& d : g.devices)
-        devices << str(d.vendor_name + "  " + d.slot + "  " + d.driver_model + "  " + d.power_state);
-      chips.hint(devices.isEmpty() ? "未发现图形设备" : devices.join('\n'));
-      for (const auto& b : g.blockers) tasks << QString("%1   PID %2").arg(str(b.name)).arg(b.pid);
-      blockers.hint(tasks.isEmpty() ? "未检测到占用" : tasks.join('\n'));
+      graphics.hint(g.hybrid_mode ? "根据负载切换显卡工作模式，更改可能需要重启。" : str(g.mode_summary));
     });
     render.emplace_back(addGpuSettings(gpu, settings, test));
     Card screen(display, "显示器");
@@ -755,8 +1855,9 @@ class Window final : public QWidget {
 
     class DisplayControls final : public QObject {
       Window *owner;
-      ui::Card screen, resolution, frequency, backlight, power;
+      ui::Card screen, resolution, frequency, hdrCard, backlight, power;
       QComboBox *sizes, *rates;
+      ui::Toggle *hdrToggle;
       QSlider *brightness;
       QPushButton *off;
       QString doctor = QStandardPaths::findExecutable("kscreen-doctor");
@@ -843,6 +1944,13 @@ class Window final : public QWidget {
         frequency.box->setVisible(!active.isEmpty());
         sizes->setEnabled(sizes->count()>1);
         rates->setEnabled(rates->count()>1);
+        const bool hasHdr = data.contains("hdr") && data.value("hdr").isBool();
+        hdrCard.box->setVisible(hasHdr);
+        if (hasHdr) {
+          QSignalBlocker block(hdrToggle);
+          hdrToggle->setChecked(data.value("hdr").toBool());
+          hdrCard.hint(hdrToggle->isChecked() ? "已开启高动态范围显示" : "已关闭高动态范围显示");
+        }
       }
 
       void finish(QString error={}) {
@@ -918,10 +2026,26 @@ class Window final : public QWidget {
      public:
       DisplayControls(Window* win,QVBoxLayout* v,ui::Card card)
           : QObject(v), owner(win), screen(card), resolution(v,"分辨率"), frequency(v,"刷新率"),
-            backlight(v,"内置屏幕亮度"), power(v,"关闭显示器"),
+            hdrCard(v,"HDR"), backlight(v,"内置屏幕亮度"), power(v,"关闭显示器"),
             sizes(resolution.add(new QComboBox)), rates(frequency.add(new QComboBox)),
+            hdrToggle(hdrCard.add(new ui::Toggle("HDR"))),
             brightness(backlight.add(new QSlider(Qt::Horizontal))), off(power.add(new QPushButton("关闭"))) {
-        for(auto box:{resolution.box,frequency.box,backlight.box,power.box}) box->hide();
+        for(auto box:{resolution.box,frequency.box,hdrCard.box,backlight.box,power.box}) box->hide();
+        hdrCard.icon(11);
+        connect(hdrToggle,&ui::Toggle::clicked,this,[this](bool on){
+          const QString name=output["name"].toString();
+          if (name.isEmpty() || doctor.isEmpty()) return;
+          hdrToggle->setEnabled(false);
+          command(doctor,{QString("output.%1.hdr.%2").arg(name,on?"enable":"disable")},
+                  [this,on](bool ok,QByteArray){
+                    hdrToggle->setEnabled(true);
+                    if (!ok) {
+                      QSignalBlocker b(hdrToggle);
+                      hdrToggle->setChecked(!on);
+                      owner->showMessage("切换 HDR 失败，当前显示器或桌面可能不支持。",true);
+                    } else hdrCard.hint(on ? "已开启高动态范围显示" : "已关闭高动态范围显示");
+                  });
+        });
         for(auto combo:{sizes,rates}) combo->setMinimumWidth(154);
         brightness->setRange(1,100);
         brightness->setMinimumWidth(154);
@@ -1107,7 +2231,7 @@ class Window final : public QWidget {
       auto show = [](QLabel* field, const QString& reading) {
         field->setText(reading.isEmpty() ? QStringLiteral("—") : reading);
       };
-      show(temp, b.has_temp ? QString::number(b.temp_celsius, 'f', 1) + " °C" : QString{});
+      show(temp, b.has_temp ? QString::number(b.temp_celsius, 'f', 1) + " °C" : QStringLiteral("— °C"));
       show(remaining, metrics.remaining);
       show(capacity, metrics.capacity);
       show(design, metrics.design);
@@ -1154,8 +2278,6 @@ class Window final : public QWidget {
     auto* slider = level.add(new QSlider(Qt::Horizontal));
     slider->setFixedSize(202, 30);
     slider->setTickPosition(QSlider::TicksBelow);
-    slider->setStyleSheet("QSlider::groove:horizontal{height:4px;background:#494a4b;border-radius:2px;}"
-                          "QSlider::handle:horizontal{width:16px;margin:-6px 0;background:#0067c0;border-radius:8px;}");
     auto* presets = new QMenu(slider);
     slider->setContextMenuPolicy(Qt::CustomContextMenu);
     slider->setToolTip("拖动调整亮度，右键选择预设");
@@ -1173,7 +2295,7 @@ class Window final : public QWidget {
         updateData([value](auto& c) { return c.set_kbd_preset(value); });
       });
     }
-    v->addSpacing(18);
+    v->addSpacing(12);
     auto* profiles = new QButtonGroup(this);
     auto* bar = new QHBoxLayout;
     bar->setSpacing(8);
@@ -1184,11 +2306,12 @@ class Window final : public QWidget {
       b->setCheckable(true);
       b->setFixedHeight(36);
       b->setStyleSheet("QPushButton {background:palette(button); font-size:15px;}"
-                       "QPushButton:hover {border-color:#777;} QPushButton:checked {background:#0067c0;color:white;}");
+                       "QPushButton:hover {border-color:palette(highlight);}"
+                       "QPushButton:checked {background:palette(highlight);color:palette(highlighted-text);}");
       profiles->addButton(b, i);
       bar->addWidget(b, 1);
     }
-    v->addSpacing(38);
+    v->addSpacing(18);
 
     class KeyboardView final : public QWidget {
       struct Lamp { QRectF rect; int hue; int zone; };
@@ -1415,12 +2538,120 @@ class Window final : public QWidget {
       fans.hint(f.isEmpty() ? "暂无读数" : f.join('\n'));
     });
     v->addWidget(label("自定义风扇曲线", "group"));
+    class FanCurveCanvas final : public QWidget {
+     public:
+      std::vector<FanCurvePoint> points;
+      bool editable = false;
+      int dragging = -1;
+      std::function<void(const std::vector<FanCurvePoint>&)> onChanged;
+      explicit FanCurveCanvas() {
+        setMinimumHeight(140);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setMouseTracking(true);
+      }
+      QRectF plotRect() const { return QRectF(46, 14, width() - 62, height() - 36); }
+      QPointF toScreen(const FanCurvePoint& pt) const {
+        const auto r = plotRect();
+        const double maxY = (!points.empty() && points.back().rpm_or_pct > 100) ? 6000.0 : 100.0;
+        return {r.left() + std::clamp(pt.temp_c, 0, 100) / 100.0 * r.width(),
+                r.bottom() - std::clamp<double>(pt.rpm_or_pct, 0, maxY) / maxY * r.height()};
+      }
+      FanCurvePoint fromScreen(QPointF p) const {
+        const auto r = plotRect();
+        const double maxY = (!points.empty() && points.back().rpm_or_pct > 100) ? 6000.0 : 100.0;
+        const int t = std::clamp(qRound((p.x() - r.left()) / qMax(1.0, r.width()) * 100.0), 0, 100);
+        const int v = std::clamp(qRound((r.bottom() - p.y()) / qMax(1.0, r.height()) * maxY), 0, int(maxY));
+        return {t, v};
+      }
+      void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const auto r = plotRect();
+        const auto fg = palette().color(QPalette::WindowText);
+        const auto accent = palette().color(QPalette::Highlight);
+        QColor grid = fg; grid.setAlpha(35);
+        p.setPen(QPen(grid, 1, Qt::DashLine));
+        for (int i = 0; i <= 4; ++i) {
+          const double y = r.top() + r.height() * i / 4.0;
+          const double x = r.left() + r.width() * i / 4.0;
+          p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y));
+          p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()));
+        }
+        p.setPen(fg);
+        QFont f = p.font(); f.setPointSize(9); p.setFont(f);
+        const bool isRpm = !points.empty() && points.back().rpm_or_pct > 100;
+        p.drawText(QRectF(0, r.top() - 6, 42, 16), Qt::AlignRight | Qt::AlignVCenter, isRpm ? "6000" : "100%");
+        p.drawText(QRectF(0, r.bottom() - 8, 42, 16), Qt::AlignRight | Qt::AlignVCenter, "0");
+        for (int t : {0, 25, 50, 75, 100})
+          p.drawText(QRectF(r.left() + r.width() * t / 100.0 - 18, r.bottom() + 4, 36, 16),
+                     Qt::AlignCenter, QString("%1°C").arg(t));
+        if (points.empty()) {
+          p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 120));
+          p.drawText(r, Qt::AlignCenter, "无自定义曲线数据");
+          return;
+        }
+        QPainterPath line;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+          const auto pt = toScreen(points[i]);
+          if (!i) line.moveTo(pt); else line.lineTo(pt);
+        }
+        p.setPen(QPen(accent, 2.2));
+        p.drawPath(line);
+        for (const auto& pt : points) {
+          const auto s = toScreen(pt);
+          p.setBrush(editable ? accent : palette().color(QPalette::Button));
+          p.setPen(QPen(fg, 1.2));
+          p.drawEllipse(s, 5.5, 5.5);
+        }
+      }
+      void mousePressEvent(QMouseEvent* e) override {
+        if (!editable || e->button() != Qt::LeftButton) return;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+          if (QLineF(toScreen(points[i]), e->position()).length() <= 10.0) {
+            dragging = int(i);
+            return;
+          }
+        }
+      }
+      void mouseMoveEvent(QMouseEvent* e) override {
+        if (!editable || dragging < 0 || dragging >= int(points.size())) return;
+        auto np = fromScreen(e->position());
+        if (dragging > 0) np.temp_c = std::max(np.temp_c, points[dragging - 1].temp_c + 1);
+        if (dragging + 1 < int(points.size())) np.temp_c = std::min(np.temp_c, points[dragging + 1].temp_c - 1);
+        points[dragging] = np;
+        update();
+        if (onChanged) onChanged(points);
+      }
+      void mouseReleaseEvent(QMouseEvent*) override { dragging = -1; }
+    };
     for (int i = 1; i <= 2; i++) {
-      Card fan(v, QString("风扇 %1").arg(i));
-      auto* line = fan.add(new QLineEdit);
-      line->setMinimumWidth(240);
+      auto* box = new QFrame;
+      box->setObjectName("card");
+      auto* col = column(box, 6);
+      col->setContentsMargins(19, 12, 19, 14);
+      auto* topRow = new QHBoxLayout;
+      auto* titleLbl = label(QString("风扇 %1").arg(i), "cardTitle");
+      auto* hintLbl = label("未发现曲线控制接口", "sub");
+      auto* textCol = column(nullptr, 2);
+      textCol->addWidget(titleLbl);
+      textCol->addWidget(hintLbl);
+      topRow->addLayout(textCol, 1);
+      auto* line = new QLineEdit;
+      line->setMinimumWidth(220);
       line->setPlaceholderText("温度:数值,温度:数值");
-      auto* apply = fan.add(new QPushButton("应用"));
+      auto* apply = new QPushButton("应用");
+      topRow->addWidget(line);
+      topRow->addWidget(apply);
+      col->addLayout(topRow);
+      auto* canvas = new FanCurveCanvas;
+      col->addWidget(canvas);
+      v->addWidget(box);
+      canvas->onChanged = [line](const std::vector<FanCurvePoint>& pts) {
+        QStringList encoded;
+        for (const auto& pt : pts) encoded << QString("%1:%2").arg(pt.temp_c).arg(pt.rpm_or_pct);
+        line->setText(encoded.join(','));
+        line->setModified(true);
+      };
       connect(apply, &QPushButton::clicked, this, [this, i, line] {
         auto cmd = parse_and_validate_ipc_request("SET_FAN_CURVE " + std::to_string(i) + " " +
                                                   line->text().trimmed().toStdString());
@@ -1432,13 +2663,19 @@ class Window final : public QWidget {
       });
       render.emplace_back([=](const SystemSnapshot& s) {
         const auto& th = s.thermals;
-        fan.box->setEnabled(th.supports_custom_curve);
+        const auto& curve = i == 1 ? th.fan1_curve : th.fan2_curve;
+        box->setEnabled(th.supports_custom_curve);
+        canvas->editable = th.supports_custom_curve;
         QStringList points;
-        for (const auto& pt : i == 1 ? th.fan1_curve : th.fan2_curve)
+        for (const auto& pt : curve)
           points << QString("%1:%2").arg(pt.temp_c).arg(pt.rpm_or_pct);
-        if (!line->isModified() && !line->hasFocus()) line->setText(points.join(','));
-        fan.hint(th.supports_custom_curve ? "按温度升序输入，数值单位取决于驱动"
-                                          : "未发现曲线控制接口");
+        if (!line->isModified() && !line->hasFocus()) {
+          line->setText(points.join(','));
+          canvas->points = curve;
+          canvas->update();
+        }
+        hintLbl->setText(th.supports_custom_curve ? "拖动节点或输入温度:转速（升序）"
+                                                  : "未发现曲线控制接口");
       });
     }
     v->addWidget(label("自定义功耗限制", "group"));
@@ -1458,6 +2695,12 @@ class Window final : public QWidget {
           Card card(limits, str(a.display_name), key);
           auto* val = rows[key] = card.add(spin(a.min_value, a.max_value, a.current_value));
           val->setSingleStep(std::max(a.scalar_increment, 1));
+          if (a.default_value >= a.min_value && a.default_value <= a.max_value) {
+            auto* reset = card.add(new QPushButton("重置"));
+            connect(reset, &QPushButton::clicked, this, [val, def = a.default_value] {
+              val->setValue(def);
+            });
+          }
           auto* save = card.add(new QPushButton("应用"));
           connect(save, &QPushButton::clicked, this, [this, val, key] {
             updateData([n = val->value(), id = key.toStdString()](auto& c) {
@@ -1474,9 +2717,18 @@ class Window final : public QWidget {
   }
 
   void automation(QVBoxLayout* v) {
-    render.emplace_back(addSessionRules(v, settings, test, menu));
+    auto* intro = ui::label("启用后，每当状态发生变化，工具箱会从上到下检查所有操作，执行符合当前条件的操作。", "sub");
+    intro->setWordWrap(true);
+    v->addWidget(intro);
+    v->addSpacing(8);
+    auto* panel = new automation_v2::Panel(v, settings, this, menu, test,
+                                           [this](const QString& msg, bool err) { showMessage(msg, err); });
+    render.emplace_back([panel](const SystemSnapshot& s) { panel->sample(s); });
+
+    v->addWidget(label("系统服务", "group"));
     auto cfg = load_automation_config();
     Card master(v, "自动切换配置", "由系统服务在电源状态发生变化时执行");
+    master.icon(15);
     autoEnabled = master.add(new Toggle("自动切换配置"));
     autoEnabled->setChecked(cfg.enabled);
     auto* interval = Card(v, "检测间隔").add(spin(250, 60000, cfg.poll_interval_ms));
@@ -1678,7 +2930,61 @@ class Window final : public QWidget {
       sensors->setVisible(on);
       if (!test) settings.setValue("sensors", on);
     });
+    Card langCard(v, "语言", "显示语言偏好（当前版本以简体中文界面为主）。");
+    langCard.icon(23);
+    auto* langCombo = langCard.add(new QComboBox);
+    langCombo->addItems({"跟随系统", "简体中文", "English"});
+    langCombo->setMinimumWidth(150);
+    langCombo->setCurrentIndex(settings.value("appearance/language", 1).toInt());
+    connect(langCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
+      if (!test) settings.setValue("appearance/language", i);
+    });
+    Card backdropCard(v, "窗口背景效果", "Wayland/X11 下控制主面板半透明效果。");
+    backdropCard.icon(11);
+    auto* backdropCombo = backdropCard.add(new QComboBox);
+    backdropCombo->addItems({"无", "半透明"});
+    backdropCombo->setMinimumWidth(150);
+    backdropCombo->setCurrentIndex(settings.value("appearance/backdrop", 0).toInt());
+    connect(backdropCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
+      if (!test) settings.setValue("appearance/backdrop", i);
+      setWindowOpacity(i == 1 ? 0.94 : 1.0);
+    });
+    if (backdropCombo->currentIndex() == 1 && !test) setWindowOpacity(0.94);
+    Card hwAccelCard(v, "硬件加速", "下次启动时生效；混合显卡黑屏时建议禁用。");
+    hwAccelCard.icon(17);
+    auto* hwAccelCombo = hwAccelCard.add(new QComboBox);
+    hwAccelCombo->addItems({"自动", "启用", "禁用"});
+    hwAccelCombo->setMinimumWidth(150);
+    hwAccelCombo->setCurrentIndex(settings.value("appearance/hwAccel", 0).toInt());
+    connect(hwAccelCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
+      if (!test) settings.setValue("appearance/hwAccel", i);
+    });
     v = app;
+    Card gameCard(v, "游戏检测", "用于自动化中的「游戏启动 / 退出」触发条件。");
+    gameCard.icon(22);
+    auto* gameMode = gameCard.add(new QComboBox);
+    gameMode->addItems({"禁用", "独显活动", "进程列表"});
+    gameMode->setMinimumWidth(140);
+    gameMode->setCurrentIndex(settings.value("gameDetection/mode", 1).toInt());
+    auto* gameListBtn = gameCard.add(new QPushButton("进程列表"));
+    gameListBtn->setVisible(gameMode->currentIndex() == 2);
+    connect(gameMode, &QComboBox::currentIndexChanged, this, [this, gameListBtn](int i) {
+      if (!test) settings.setValue("gameDetection/mode", i);
+      gameListBtn->setVisible(i == 2);
+    });
+    connect(gameListBtn, &QPushButton::clicked, this, [this] {
+      const QString cur = settings.value("gameDetection/processes").toStringList().join(", ");
+      bool ok = false;
+      const QString entered = QInputDialog::getText(this, "游戏进程列表",
+          "输入游戏可执行文件名（逗号分隔，不含路径）", QLineEdit::Normal, cur, &ok);
+      if (!ok) return;
+      QStringList items;
+      for (const auto& s : entered.split(',', Qt::SkipEmptyParts)) {
+        const auto t = s.trimmed();
+        if (!t.isEmpty() && !t.contains('/')) items << t;
+      }
+      if (!test) settings.setValue("gameDetection/processes", items);
+    });
     auto* login = Card(v, "登录时启动", "使用 KDE 会话的自动启动目录").add(new Toggle("登录时启动"));
     auto path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) +
                 "/autostart/lenovo-legion-toolkit.desktop";
@@ -1731,6 +3037,34 @@ class Window final : public QWidget {
     setting("记住窗口位置和大小","Wayland 下窗口位置由桌面环境决定。","remember",11,[this](bool on) {
       if (!test && !on) settings.remove("windowGeometry");
     });
+    Card notifyCard(v, "通知", "选择需要显示桌面通知的事件类型。");
+    notifyCard.icon(21);
+    auto* notifyBtn = notifyCard.add(new QPushButton("自定义"));
+    connect(notifyBtn, &QPushButton::clicked, this, [this] {
+      QDialog dlg(this);
+      dlg.setWindowTitle("通知设置");
+      dlg.setMinimumWidth(360);
+      auto* lay = new QVBoxLayout(&dlg);
+      const QList<QPair<QString, QString>> cats{
+          {"性能模式变更", "notifications/powerMode"},
+          {"充电状态变化", "notifications/battery"},
+          {"自动化执行", "notifications/automation"},
+          {"宏执行", "notifications/macro"},
+          {"检查到更新", "notifications/updates"},
+      };
+      for (const auto& [title, key] : cats) {
+        Card row(lay, title);
+        auto* t = row.add(new Toggle(title));
+        t->setChecked(settings.value(key, true).toBool());
+        connect(t, &QCheckBox::toggled, &dlg, [this, key](bool on) {
+          if (!test) settings.setValue(key, on);
+        });
+      }
+      auto* box = new QDialogButtonBox(QDialogButtonBox::Close);
+      connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+      lay->addWidget(box);
+      dlg.exec();
+    });
     render.emplace_back(addDesktopTools(v,settings,tray,test));
     addBackupSettings(v,settings,test);
     auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
@@ -1743,7 +3077,9 @@ class Window final : public QWidget {
   }
 
   void runTest() {
-    bool ok = desktopToolsTest() && lampEditorSelfTest() && ::automation::checkTriggers() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 && !to_json(snapshot).empty() &&
+    bool ok = desktopToolsTest() && lampEditorSelfTest() && ::automation::checkTriggers() &&
+              automation_v2::selfTest() && macroSelfTest() && pages->count() == 9 && profile->count() == 5 &&
+              !to_json(snapshot).empty() &&
               parse_automation_ini(serialize_automation_ini(load_automation_config())).has_value();
     for (int i = 0; i < pages->count(); i++) {
       nav->button(i)->click();
@@ -1779,8 +3115,8 @@ class Window final : public QWidget {
       auto path = qEnvironmentVariable("LLT_SCREENSHOT");
       bool passed = ok && (path.isEmpty() || grab().save(path));
       if (!path.isEmpty()) {
-        const QStringList names{"home", "battery", "keyboard", "cooling", "rules", "macro"};
-        for (int i : {1, 2, 4, 5}) {
+        const QStringList names{"home", "battery", "keyboard", "cooling", "rules", "macro", "updates", "settings"};
+        for (int i : {1, 2, 3, 4, 5, 7}) {
           nav->button(i)->click();
           // Let the scroll area settle after height-for-width widgets receive their new width.
           QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);

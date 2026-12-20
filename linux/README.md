@@ -1,4 +1,4 @@
-# Lenovo Legion Toolkit for Debian · 2.4.0
+# Lenovo Legion Toolkit for Debian · 2.5.0
 
 本目录提供 Debian 13 amd64、KDE Plasma 6 Wayland 版。Qt 6 桌面程序、命令行和系统服务使用 C++26，设备型号、BIOS 和内核信息由 C23 模块读取。Windows WPF 版保留在仓库其他目录。
 
@@ -7,7 +7,7 @@
 在包含下载包的目录执行以下命令。
 
 ```sh
-sudo apt install ./lenovo-legion-toolkit_2.4.0-1_amd64.deb
+sudo apt install ./lenovo-legion-toolkit_2.5.0-1_amd64.deb
 llt status --json
 legion-toolkit
 ```
@@ -55,7 +55,7 @@ sudo apt install python3 build-essential cmake qt6-base-dev qt6-wayland libkf6gl
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure
-bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.4.0-1_amd64.deb"
+bash packaging/build_deb.sh "$PWD" "$PWD/build" "$PWD/lenovo-legion-toolkit_2.5.0-1_amd64.deb"
 ```
 
 在 Plasma 会话执行 `QT_QPA_PLATFORM=wayland legion-toolkit --self-test`，检查九页导航、主题、灯光配置选择、自动化条件与按键录制。设置 LLT_SCREENSHOT 可输出主页以及同目录下带页面后缀的电池、键盘、自动化和宏截图。无桌面时自测使用 Qt offscreen。硬件测试通过 LLT_SYSFS_ROOT 和 LLT_PROC_ROOT 指向测试目录，IPC 测试通过 LLT_SOCKET_PATH 使用独立套接字。

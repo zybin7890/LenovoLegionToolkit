@@ -141,6 +141,44 @@ inline QIcon symbol(int index, QColor color) {
         p.drawEllipse(point,1,1);
       p.drawEllipse(8,14,4,4);
       break;
+    case 21:  // bell (notifications)
+      p.drawArc(6, 3, 12, 12, 0, 180 * 16);
+      p.drawLine(6, 9, 4, 17);
+      p.drawLine(18, 9, 20, 17);
+      p.drawLine(4, 17, 20, 17);
+      p.drawArc(10, 17, 4, 4, 180 * 16, 180 * 16);
+      break;
+    case 22:  // gamepad (game detection)
+      p.drawRoundedRect(2, 7, 20, 11, 5, 5);
+      p.drawLine(7, 10, 7, 15);
+      p.drawLine(4.5, 12.5, 9.5, 12.5);
+      p.drawPoint(16, 11);
+      p.drawPoint(18, 13);
+      break;
+    case 23:  // globe (language)
+      p.drawEllipse(3, 3, 18, 18);
+      p.drawEllipse(8, 3, 8, 18);
+      p.drawLine(3, 12, 21, 12);
+      p.drawLine(5, 7, 19, 7);
+      p.drawLine(5, 17, 19, 17);
+      break;
+    case 24:  // grip (6 dots)
+      for (int y : {7, 12, 17}) {
+        p.drawPoint(9, y);
+        p.drawPoint(15, y);
+      }
+      break;
+    case 25:  // rocket / automation pipeline
+      p.drawLine(14, 3, 21, 10);
+      p.drawPolyline(QPolygon() << QPoint(14, 3) << QPoint(7, 10) << QPoint(14, 17) << QPoint(21, 10));
+      p.drawLine(7, 10, 4, 10);
+      p.drawLine(14, 17, 14, 20);
+      p.drawLine(6, 18, 3, 21);
+      p.drawEllipse(12, 9, 3, 3);
+      break;
+    case 26:  // play triangle (quick action)
+      p.drawPolygon(QPolygon() << QPoint(7, 4) << QPoint(19, 12) << QPoint(7, 20));
+      break;
     default:
       p.drawEllipse(3, 3, 18, 18);
       p.drawPoint(12, 8);
@@ -167,22 +205,34 @@ class RailButton final : public QToolButton {
   void paintEvent(QPaintEvent*) override {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    const QColor tint = palette().color(isChecked() ? QPalette::Highlight : QPalette::WindowText);
+    const bool active = isChecked();
+    const bool hover = underMouse() || hasFocus();
+    const QColor accent = palette().color(QPalette::Highlight);
+    const QColor fg = palette().color(QPalette::WindowText);
+    const QColor tint = active ? accent : fg;
+    const QRectF pill = QRectF(rect()).adjusted(3, 2, -3, -2);
     p.setPen(Qt::NoPen);
-    if (isChecked() || underMouse() || hasFocus()) {
-      p.setBrush(palette().color(QPalette::Base));
-      p.drawRoundedRect(rect(),5,5);
+    if (active || hover) {
+      QColor bg = palette().color(QPalette::Button);
+      bg.setAlpha(active ? 235 : 150);
+      p.setBrush(bg);
+      p.drawRoundedRect(pill, 6, 6);
     }
-    if (isChecked()) {
-      p.setBrush(tint);
-      p.drawRoundedRect(1,height()/2-14,4,28,2,2);
+    if (active) {
+      p.setBrush(accent);
+      const qreal barH = qMin<qreal>(26.0, pill.height() * 0.48);
+      p.drawRoundedRect(QRectF(pill.left() + 1, pill.center().y() - barH / 2.0, 3.5, barH), 2, 2);
     }
     const bool caption = index && height() >= 54;
-    int y = height()/2 - (caption ? 23 : 13);
-    symbol(index,tint).paint(&p,QRect(width()/2-13,y,26,26));
+    const int y = height() / 2 - (caption ? 22 : 12);
+    symbol(index, active ? accent : fg).paint(&p, QRect(width() / 2 - 12, y, 24, 24));
     if (caption) {
-      p.setPen(tint);
-      p.drawText(QRect(0,y+30,width(),19),Qt::AlignCenter,text());
+      auto f = p.font();
+      f.setPointSize(9);
+      f.setWeight(active ? QFont::DemiBold : QFont::Normal);
+      p.setFont(f);
+      p.setPen(active ? tint : fg);
+      p.drawText(QRect(2, y + 27, width() - 4, 18), Qt::AlignCenter, text());
     }
   }
 };
@@ -320,13 +370,30 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
     QPushButton:pressed {background:%3;}
     QPushButton#primary:enabled {background:%5; color:%6; border-color:%5;}
     QComboBox QAbstractItemView {selection-background-color:%5; selection-color:%6;}
-    QComboBox {padding:6px 12px; font-size:15px;}
+    QComboBox {padding:6px 28px 6px 12px; font-size:15px;}
+    QComboBox::drop-down {subcontrol-origin:padding; subcontrol-position:center right; width:22px; border:0; background:transparent;}
+    QComboBox::down-arrow {width:0; height:0; border-left:4px solid transparent; border-right:4px solid transparent; border-top:5px solid %4; margin-right:6px;}
+    QComboBox::down-arrow:disabled {border-top-color:#777777;}
     QScrollBar:vertical {background:transparent; width:8px; margin:0;}
     QScrollBar::handle:vertical {background:%3; min-height:32px; border-radius:3px;}
     QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
     QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
     QProgressBar {background:%3; border-radius:3px; height:6px;}
     QProgressBar::chunk {background:%5; border-radius:3px;}
+    QCheckBox::indicator {width:18px; height:18px; border-radius:4px; border:1px solid %4; background:transparent;}
+    QCheckBox::indicator:checked {background:%5; border-color:%5;}
+    QSlider::groove:horizontal {height:4px; background:%3; border-radius:2px;}
+    QSlider::sub-page:horizontal {height:4px; background:%5; border-radius:2px;}
+    QSlider::handle:horizontal {width:16px; height:16px; margin:-6px 0; background:%5; border:2px solid %2; border-radius:8px;}
+    QSlider::handle:horizontal:hover {border-color:%6;}
+    QDialog {background:%1;}
+    QTabWidget::pane {border:1px solid %3; border-radius:5px; background:%1;}
+    QTabBar::tab {padding:6px 14px; background:transparent; border-bottom:2px solid transparent;}
+    QTabBar::tab:selected {border-bottom:2px solid %5; color:%5;}
+    QListWidget, QTreeWidget, QTableWidget {background:%2; border:1px solid %3; border-radius:4px;}
+    QPushButton#primary:hover {background:%5; border-color:%6;}
+    QPushButton#danger:enabled {background:transparent; border-color:#c64545; color:#ef7d7d;}
+    QPushButton#danger:hover:enabled {background:#c64545; color:#ffffff;}
   )")
                           .arg(panel.name(), card.name(), dark ? "#414141" : "#e2e2e2",
                                dark ? "#dedede" : "#616161", accent.name(), contrast.name(), dark ? "#454545" : "#f8f8f8");

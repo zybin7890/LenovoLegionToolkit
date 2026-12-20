@@ -6,11 +6,16 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <linux/input.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -60,6 +65,26 @@ std::string drain_fd(int fd) {
     out.append(buf, static_cast<std::size_t>(n));
   }
   ::close(fd);
+  return out;
+}
+
+void append_input_event(int fd, std::uint16_t type, std::uint16_t code, std::int32_t value) {
+  input_event ev{};
+  ev.type = type;
+  ev.code = code;
+  ev.value = value;
+  const ssize_t n = ::write(fd, &ev, sizeof(ev));
+  LLT_CHECK(n == static_cast<ssize_t>(sizeof(ev)));
+}
+
+std::vector<input_event> read_input_events_file(const fs::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  LLT_CHECK(ifs.is_open());
+  std::vector<input_event> out;
+  input_event ev{};
+  while (ifs.read(reinterpret_cast<char*>(&ev), sizeof(ev))) {
+    out.push_back(ev);
+  }
   return out;
 }
 
@@ -298,11 +323,229 @@ int main() {
 
     const auto deny_auto = aclient.send_raw("SET_AUTOMATION on 500 quiet - - - - - - -");
     LLT_CHECK(deny_auto && deny_auto->find("permission denied") != std::string::npos);
+
+    // Unprivileged peer can evaluate read-only scripts & query macro/smart-fn status,
+    // but must be rejected on mutating script calls, macro capture/play, and SET_SMART_FN.
+    LLT_CHECK(aclient.send_raw("MACRO_STATUS")->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("GET_SMART_FN")->find("\"ok\":true") != std::string::npos);
+    const auto ro_script = aclient.send_raw(
+        "SCRIPT_EVAL ro1 " + llt::base64url_encode("PowerMode.Get()"));
+    LLT_CHECK(ro_script && ro_script->find("\"ok\":true") != std::string::npos);
+    const auto mut_script = aclient.send_raw(
+        "SCRIPT_EVAL ro1 " + llt::base64url_encode("PowerMode.Set(\"quiet\")"));
+    LLT_CHECK(mut_script && mut_script->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("MACRO_RECORD_START kbd")->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("MACRO_RECORD_POLL")->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("MACRO_RECORD_STOP")->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("MACRO_STOP")->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("SET_SMART_FN 1")->find("permission denied") != std::string::npos);
+    const std::string encoded_key = llt::base64url_encode("k:30:1:0,k:30:0:10");
+    LLT_CHECK(aclient.send_raw("MACRO_PLAY 1 1 " + encoded_key)->find("permission denied") != std::string::npos);
+
     if (as_root) LLT_CHECK(::seteuid(0) == 0);
     LLT_CHECK(llt_test::read_text(fw_attr / "current_value") == before_pl1);
     LLT_CHECK(!fs::exists(llt::automation_config_path()));
     ::kill(apid, SIGTERM);
     ::waitpid(apid, &status, 0);
+  }
+
+  // Test stateful Script Console IPC, simulated evdev/uinput Macro Record & Playback,
+  // and Wayland Global Smart Fn Lock (hold & tap) over real Unix socket.
+  {
+    const fs::path input_dir = env.root / "input";
+    const fs::path uinput_sink = env.root / "uinput.bin";
+    fs::create_directories(input_dir);
+    llt_test::write_text(uinput_sink, "");
+    llt_test::write_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock", "1\n");
+
+    // Create a FIFO event0 so we can push live evdev events into the running daemon.
+    const fs::path fifo_path = input_dir / "event0";
+    LLT_CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+
+    const fs::path d2_sock = env.root / "llt_v25.sock";
+    const pid_t d2_pid = ::fork();
+    LLT_CHECK(d2_pid >= 0);
+    if (d2_pid == 0) {
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::setenv("LLT_SOCKET_PATH", d2_sock.c_str(), 1);
+      ::setenv("LLT_INPUT_DIR", input_dir.c_str(), 1);
+      ::setenv("LLT_UINPUT_PATH", uinput_sink.c_str(), 1);
+      ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--no-automation", "--socket", d2_sock.c_str(), nullptr);
+      ::_exit(127);
+    }
+
+    const llt::IpcClient c2(d2_sock);
+    bool d2_ready = false;
+    for (int i = 0; i < 40; ++i) {
+      if (c2.is_daemon_reachable()) {
+        d2_ready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(d2_ready);
+
+    // 1. Stateful Script Console IPC tests
+    const auto sc1 = c2.send_raw("SCRIPT_EVAL s1 " + llt::base64url_encode(
+        "var base = Battery.Capacity();\nPowerMode.Set(\"performance\");\nvar m = PowerMode.Get();\nPrint($\"m={m},pct={base}\");"));
+    LLT_CHECK(sc1 && sc1->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(sc1->find("m=performance,pct=78") != std::string::npos);
+    LLT_CHECK(llt_test::read_text(env.sysfs / "firmware/acpi/platform_profile") == "performance");
+
+    const auto sc2 = c2.send_raw("SCRIPT_EVAL s1 " + llt::base64url_encode("base + 22"));
+    LLT_CHECK(sc2 && sc2->find("\"value\":\"100\"") != std::string::npos);
+
+    const auto sc_obj = c2.send_raw("SCRIPT_EVAL s1 " + llt::base64url_encode(
+        "RGB.SetZones(\"#112233\",\"#445566\",\"#778899\",\"#aabbcc\");\n"
+        "Battery.SetConservation(true);\n"
+        "if (Fan.MaxTemp() > 50) { Print(\"hot\"); } else { Print(\"cool\"); }\n"
+        "GPU.Mode()"));
+    LLT_CHECK(sc_obj && sc_obj->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(sc_obj->find("hot") != std::string::npos);
+    LLT_CHECK(llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/conservation_mode") == "1");
+
+    const auto sc_vars = c2.send_raw("SCRIPT_VARS s1");
+    LLT_CHECK(sc_vars && sc_vars->find("\"base\":\"78\"") != std::string::npos);
+
+    LLT_CHECK(c2.send_raw("SCRIPT_RESET s1")->find("\"reset\":true") != std::string::npos);
+    const auto sc_after_reset = c2.send_raw("SCRIPT_EVAL s1 " + llt::base64url_encode("base"));
+    LLT_CHECK(sc_after_reset && sc_after_reset->find("\"ok\":false") != std::string::npos);
+    LLT_CHECK(sc_after_reset->find("\"line\":1") != std::string::npos);
+
+    // 2. Macro status & simulated evdev recording + uinput playback
+    const auto mstat = c2.send_raw("MACRO_STATUS");
+    LLT_CHECK(mstat && mstat->find("\"evdev_available\":true") != std::string::npos);
+    LLT_CHECK(mstat->find("\"uinput_available\":true") != std::string::npos);
+
+    LLT_CHECK(c2.send_raw("MACRO_RECORD_START all")->find("\"recording\":true") != std::string::npos);
+    const int fifo_wfd = ::open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK);
+    LLT_CHECK(fifo_wfd >= 0);
+    append_input_event(fifo_wfd, EV_KEY, KEY_A, 1);
+    append_input_event(fifo_wfd, EV_KEY, KEY_A, 0);
+    append_input_event(fifo_wfd, EV_KEY, BTN_LEFT, 1);
+    append_input_event(fifo_wfd, EV_KEY, BTN_LEFT, 0);
+    append_input_event(fifo_wfd, EV_REL, REL_WHEEL, 1);
+    append_input_event(fifo_wfd, EV_REL, REL_X, 12);
+    append_input_event(fifo_wfd, EV_REL, REL_Y, -5);
+    append_input_event(fifo_wfd, EV_SYN, SYN_REPORT, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    const auto mstop = c2.send_raw("MACRO_RECORD_STOP");
+    LLT_CHECK(mstop && mstop->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(mstop->find("\"count\":6") != std::string::npos);
+    ::close(fifo_wfd);
+
+    // Invalid unbalanced macro rejected
+    LLT_CHECK(c2.send_raw("MACRO_PLAY 1 1 " + llt::base64url_encode("k:30:1:0"))->find("\"ok\":false") != std::string::npos);
+
+    // Play balanced macro to simulated uinput sink
+    const std::string play_seq = "k:30:1:0,k:30:0:5,b:272:1:5,b:272:0:5,w:0:1:5,m:12:-5:5";
+    LLT_CHECK(c2.send_raw("MACRO_PLAY 1 1 0 " + llt::base64url_encode(play_seq))->find("\"playing\":true") != std::string::npos);
+    bool finished_play = false;
+    for (int i = 0; i < 40; ++i) {
+      const auto ms = c2.send_raw("MACRO_STATUS");
+      if (ms && ms->find("\"playing\":false") != std::string::npos) {
+        finished_play = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(finished_play);
+    const auto written = read_input_events_file(uinput_sink);
+    bool saw_a_down = false, saw_btn_down = false, saw_wheel = false, saw_motion = false;
+    for (const auto& ev : written) {
+      if (ev.type == EV_KEY && ev.code == KEY_A && ev.value == 1) saw_a_down = true;
+      if (ev.type == EV_KEY && ev.code == BTN_LEFT && ev.value == 1) saw_btn_down = true;
+      if (ev.type == EV_REL && ev.code == REL_WHEEL && ev.value == 1) saw_wheel = true;
+      if (ev.type == EV_REL && ev.code == REL_X && ev.value == 12) saw_motion = true;
+    }
+    LLT_CHECK(saw_a_down && saw_btn_down && saw_wheel && saw_motion);
+
+    // 3. Simulated Wayland Global Smart Fn Lock (hold & tap)
+    LLT_CHECK(c2.send_raw("SET_SMART_FN 1")->find("\"evdev_available\":true") != std::string::npos);
+    const int sf_wfd = ::open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK);
+    LLT_CHECK(sf_wfd >= 0);
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 1);
+    append_input_event(sf_wfd, EV_SYN, SYN_REPORT, 0);
+    bool unlocked = false;
+    for (int i = 0; i < 20; ++i) {
+      if (llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "0") {
+        unlocked = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    LLT_CHECK(unlocked);
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 0);
+    append_input_event(sf_wfd, EV_SYN, SYN_REPORT, 0);
+    bool restored = false;
+    for (int i = 0; i < 20; ++i) {
+      if (llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "1") {
+        restored = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    LLT_CHECK(restored);
+
+    // Mode 3: tap Alt toggles Fn Lock; Alt+Tab must NOT toggle
+    std::this_thread::sleep_for(std::chrono::milliseconds(170));
+    LLT_CHECK(c2.send_raw("SET_SMART_FN 3")->find("\"smart_fn_mode\":3") != std::string::npos);
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 1);
+    append_input_event(sf_wfd, EV_KEY, KEY_TAB, 1);
+    append_input_event(sf_wfd, EV_KEY, KEY_TAB, 0);
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    LLT_CHECK(llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "1");
+
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 1);
+    append_input_event(sf_wfd, EV_KEY, KEY_LEFTALT, 0);
+    bool toggled = false;
+    for (int i = 0; i < 20; ++i) {
+      if (llt_test::read_text(env.sysfs / "bus/platform/drivers/ideapad_acpi/VPC2004:00/fn_lock") == "0") {
+        toggled = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    LLT_CHECK(toggled);
+    ::close(sf_wfd);
+
+    ::kill(d2_pid, SIGTERM);
+    ::waitpid(d2_pid, &status, 0);
+  }
+
+  // Missing evdev/uinput nodes must report unavailable cleanly without crashing.
+  {
+    const fs::path d3_sock = env.root / "llt_no_evdev.sock";
+    const pid_t d3_pid = ::fork();
+    LLT_CHECK(d3_pid >= 0);
+    if (d3_pid == 0) {
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::setenv("LLT_SOCKET_PATH", d3_sock.c_str(), 1);
+      ::setenv("LLT_INPUT_DIR", (env.root / "missing_input").c_str(), 1);
+      ::setenv("LLT_UINPUT_PATH", (env.root / "missing_uinput").c_str(), 1);
+      ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--no-automation", "--socket", d3_sock.c_str(), nullptr);
+      ::_exit(127);
+    }
+    const llt::IpcClient c3(d3_sock);
+    bool d3_ready = false;
+    for (int i = 0; i < 40; ++i) {
+      if (c3.is_daemon_reachable()) {
+        d3_ready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(d3_ready);
+    const auto st3 = c3.send_raw("MACRO_STATUS");
+    LLT_CHECK(st3 && st3->find("\"evdev_available\":false") != std::string::npos);
+    LLT_CHECK(st3->find("\"uinput_available\":false") != std::string::npos);
+    LLT_CHECK(c3.send_raw("MACRO_RECORD_START kbd")->find("\"ok\":false") != std::string::npos);
+    ::kill(d3_pid, SIGTERM);
+    ::waitpid(d3_pid, &status, 0);
   }
 
   std::cout << "test_llt_daemon_ipc passed\n";

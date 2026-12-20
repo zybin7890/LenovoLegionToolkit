@@ -6,8 +6,12 @@
 #include <array>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace llt {
@@ -29,7 +33,61 @@ enum class IpcCommandKind : std::uint8_t {
   SetChargeThreshold,
   SetPowerLed,
   SetAutomation,
-  ReloadConfig
+  ReloadConfig,
+  ScriptEval,
+  ScriptReset,
+  ScriptVars,
+  MacroStatus,
+  MacroRecordStart,
+  MacroRecordPoll,
+  MacroRecordStop,
+  MacroPlay,
+  MacroStop,
+  GetSmartFn,
+  SetSmartFn
+};
+
+enum class MacroStepKind : std::uint8_t {
+  Keyboard = 0,
+  Button = 1,
+  Wheel = 2,
+  Motion = 3
+};
+
+struct MacroEvent {
+  MacroStepKind kind{MacroStepKind::Keyboard};
+  int code{0};
+  bool down{false};
+  int x{0};
+  int y{0};
+  int delay_ms{0};
+};
+
+struct ScriptValue {
+  std::variant<std::monostate, bool, std::int64_t, double, std::string> data{};
+  [[nodiscard]] std::string to_display() const;
+  [[nodiscard]] std::string type_name() const noexcept;
+  [[nodiscard]] bool to_bool() const noexcept;
+};
+
+struct ScriptSession {
+  std::map<std::string, ScriptValue> vars;
+  std::uint64_t eval_count{0};
+  void reset() noexcept {
+    vars.clear();
+    eval_count = 0;
+  }
+  [[nodiscard]] std::string vars_json() const;
+};
+
+struct ScriptEvalResult {
+  bool ok{false};
+  std::string output;
+  std::string value;
+  std::string error;
+  int error_line{0};
+  std::string vars_json{"{}"};
+  bool reload_requested{false};
 };
 
 struct IpcCommand {
@@ -48,6 +106,14 @@ struct IpcCommand {
   int charge_end{0};
   int power_led_value{0};
   AutomationConfig automation;
+  std::string session_id;
+  std::string script_code;
+  int macro_sources{1};  // bit 0 = keyboard, bit 1 = mouse/pointer
+  int macro_repeat{1};
+  bool macro_ignore_delay{false};
+  bool macro_interrupt_on_other_key{false};
+  std::vector<MacroEvent> macro_events;
+  int smart_fn_mode{0};  // 0=off, 1=hold Alt, 2=hold Alt/Ctrl/Shift, 3=tap Alt toggle
 };
 
 struct IpcPeerCred {
@@ -63,6 +129,20 @@ struct IpcAuthPolicy {
 
 [[nodiscard]] std::filesystem::path default_socket_path();
 [[nodiscard]] bool contains_unsafe_chars(std::string_view text) noexcept;
+[[nodiscard]] bool is_valid_session_id(std::string_view id) noexcept;
+[[nodiscard]] bool is_valid_smart_fn_mode(int mode) noexcept;
+[[nodiscard]] std::string base64url_encode(std::string_view input);
+[[nodiscard]] std::expected<std::string, std::string> base64url_decode(std::string_view input);
+[[nodiscard]] std::string encode_macro_events(const std::vector<MacroEvent>& events);
+[[nodiscard]] std::expected<std::vector<MacroEvent>, std::string>
+decode_and_validate_macro_events(std::string_view encoded);
+[[nodiscard]] std::string macro_events_to_json(const std::vector<MacroEvent>& events);
+[[nodiscard]] ScriptEvalResult evaluate_script(ScriptSession& session,
+                                               std::string_view code,
+                                               const SysfsBackend& sysfs,
+                                               bool allow_mutations);
+[[nodiscard]] std::string script_eval_result_to_json(std::string_view session_id,
+                                                     const ScriptEvalResult& res);
 [[nodiscard]] bool is_ipc_mutation(IpcCommandKind kind) noexcept;
 [[nodiscard]] bool is_peer_authorized_for_mutation(const IpcPeerCred& peer,
                                                    const IpcAuthPolicy& policy);

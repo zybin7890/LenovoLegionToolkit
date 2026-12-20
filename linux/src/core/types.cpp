@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <sstream>
 
@@ -545,6 +546,304 @@ std::string format_power_limits_human(const std::vector<PowerLimitAttribute>& li
                       l.default_value, l.scalar_increment, l.display_name);
   }
   return os.str();
+}
+
+namespace {
+
+bool is_safe_control_free(std::string_view sv) noexcept {
+  return std::ranges::none_of(sv, [](unsigned char c) {
+    return c < 0x20 || c == 0x7f;
+  });
+}
+
+bool parse_hhmm(std::string_view sv) noexcept {
+  if (sv.size() != 5 || sv[2] != ':') return false;
+  int h = 0, m = 0;
+  auto r1 = std::from_chars(sv.data(), sv.data() + 2, h);
+  auto r2 = std::from_chars(sv.data() + 3, sv.data() + 5, m);
+  return r1.ec == std::errc{} && r1.ptr == sv.data() + 2 &&
+         r2.ec == std::errc{} && r2.ptr == sv.data() + 5 &&
+         h >= 0 && h <= 23 && m >= 0 && m <= 59;
+}
+
+std::optional<int> parse_strict_int(std::string_view sv, int lo, int hi) noexcept {
+  if (sv.empty()) return std::nullopt;
+  int v = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  if (ec == std::errc{} && ptr == sv.data() + sv.size() && v >= lo && v <= hi) return v;
+  return std::nullopt;
+}
+
+bool is_valid_resolution_str(std::string_view sv) noexcept {
+  const auto x = sv.find('x');
+  if (x == std::string_view::npos || x == 0 || x + 1 >= sv.size()) return false;
+  return parse_strict_int(sv.substr(0, x), 320, 15360).has_value() &&
+         parse_strict_int(sv.substr(x + 1), 200, 8640).has_value();
+}
+
+bool is_valid_rgb_zones_str(std::string_view sv) noexcept {
+  int count = 0;
+  std::size_t pos = 0;
+  while (pos <= sv.size()) {
+    const auto sep = sv.find_first_of(", ", pos);
+    const auto tok = sep == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, sep - pos);
+    std::string_view hex = tok.starts_with('#') ? tok.substr(1) : tok;
+    if (hex.size() != 6) return false;
+    for (unsigned char c : hex) {
+      if (!std::isxdigit(c)) return false;
+    }
+    ++count;
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
+  }
+  return count == 4;
+}
+
+}  // namespace
+
+std::string_view to_string(AutomationTriggerKind kind) noexcept {
+  switch (kind) {
+    case AutomationTriggerKind::Manual: return "manual";
+    case AutomationTriggerKind::Startup: return "startup";
+    case AutomationTriggerKind::AcConnected: return "ac_connected";
+    case AutomationTriggerKind::AcDisconnected: return "ac_disconnected";
+    case AutomationTriggerKind::LowWattageAcConnected: return "low_wattage_ac";
+    case AutomationTriggerKind::BatteryBelow: return "battery_below";
+    case AutomationTriggerKind::BatteryAbove: return "battery_above";
+    case AutomationTriggerKind::Time: return "time";
+    case AutomationTriggerKind::TimeRange: return "time_range";
+    case AutomationTriggerKind::Periodic: return "periodic";
+    case AutomationTriggerKind::ExternalDisplayConnected: return "external_display_connected";
+    case AutomationTriggerKind::ExternalDisplayDisconnected: return "external_display_disconnected";
+    case AutomationTriggerKind::ProcessStarted: return "process_started";
+    case AutomationTriggerKind::ProcessExited: return "process_exited";
+    case AutomationTriggerKind::GameStarted: return "game_started";
+    case AutomationTriggerKind::GameStopped: return "game_stopped";
+    case AutomationTriggerKind::PowerModeChanged: return "power_mode_changed";
+    case AutomationTriggerKind::HybridModeEnabled: return "hybrid_mode_on";
+    case AutomationTriggerKind::HybridModeDisabled: return "hybrid_mode_off";
+    case AutomationTriggerKind::SessionLocked: return "session_locked";
+    case AutomationTriggerKind::SessionUnlocked: return "session_unlocked";
+    case AutomationTriggerKind::Resume: return "resume";
+    case AutomationTriggerKind::LidClosed: return "lid_closed";
+    case AutomationTriggerKind::LidOpened: return "lid_opened";
+    case AutomationTriggerKind::WifiConnected: return "wifi_connected";
+    case AutomationTriggerKind::WifiDisconnected: return "wifi_disconnected";
+    case AutomationTriggerKind::UserInactivity: return "user_inactivity";
+  }
+  return "manual";
+}
+
+std::optional<AutomationTriggerKind> parse_automation_trigger(std::string_view text) noexcept {
+  const auto clean = to_lower_ascii(trim_view(text));
+  for (int i = 0; i <= static_cast<int>(AutomationTriggerKind::UserInactivity); ++i) {
+    const auto k = static_cast<AutomationTriggerKind>(i);
+    if (to_string(k) == clean) return k;
+  }
+  return std::nullopt;
+}
+
+std::string_view to_string(AutomationActionKind kind) noexcept {
+  switch (kind) {
+    case AutomationActionKind::PowerMode: return "power_mode";
+    case AutomationActionKind::FanMaxSpeed: return "fan_max_speed";
+    case AutomationActionKind::ConservationMode: return "conservation_mode";
+    case AutomationActionKind::RapidCharge: return "rapid_charge";
+    case AutomationActionKind::OvernightCharge: return "overnight_charge";
+    case AutomationActionKind::DisplayRefreshRate: return "display_refresh_rate";
+    case AutomationActionKind::DisplayResolution: return "display_resolution";
+    case AutomationActionKind::DisplayHdr: return "display_hdr";
+    case AutomationActionKind::DisplayBrightness: return "display_brightness";
+    case AutomationActionKind::DisplayTurnOff: return "display_turn_off";
+    case AutomationActionKind::DisplayTurnOn: return "display_turn_on";
+    case AutomationActionKind::KbdPreset: return "kbd_preset";
+    case AutomationActionKind::KbdBrightness: return "kbd_brightness";
+    case AutomationActionKind::KbdRgbZones: return "kbd_rgb_zones";
+    case AutomationActionKind::Overdrive: return "overdrive";
+    case AutomationActionKind::HybridMode: return "hybrid_mode";
+    case AutomationActionKind::DeactivateGpuKillApps: return "deactivate_gpu_kill_apps";
+    case AutomationActionKind::FnLock: return "fn_lock";
+    case AutomationActionKind::TouchpadLock: return "touchpad_lock";
+    case AutomationActionKind::CameraPower: return "camera_power";
+    case AutomationActionKind::UsbCharging: return "usb_charging";
+    case AutomationActionKind::PowerLed: return "power_led";
+    case AutomationActionKind::Macro: return "macro";
+    case AutomationActionKind::CloseApp: return "close_app";
+    case AutomationActionKind::ShowApp: return "show_app";
+    case AutomationActionKind::RunScript: return "run_script";
+    case AutomationActionKind::Notification: return "notification";
+    case AutomationActionKind::PlaySound: return "play_sound";
+    case AutomationActionKind::SpeakerMute: return "speaker_mute";
+    case AutomationActionKind::SpeakerVolume: return "speaker_volume";
+    case AutomationActionKind::MicrophoneMute: return "microphone_mute";
+    case AutomationActionKind::Wifi: return "wifi";
+    case AutomationActionKind::AirplaneMode: return "airplane_mode";
+    case AutomationActionKind::Delay: return "delay";
+  }
+  return "delay";
+}
+
+std::optional<AutomationActionKind> parse_automation_action(std::string_view text) noexcept {
+  const auto clean = to_lower_ascii(trim_view(text));
+  for (int i = 0; i <= static_cast<int>(AutomationActionKind::Delay); ++i) {
+    const auto k = static_cast<AutomationActionKind>(i);
+    if (to_string(k) == clean) return k;
+  }
+  return std::nullopt;
+}
+
+std::expected<void, std::string> validate_automation_step(const AutomationStep& step) {
+  if (!is_safe_control_free(step.value) || !is_safe_control_free(step.args)) {
+    return std::unexpected("automation step contains control characters");
+  }
+  if (step.value.size() > 512 || step.args.size() > 512) {
+    return std::unexpected("automation step value/args exceeds 512 bytes");
+  }
+  switch (step.kind) {
+    case AutomationActionKind::PowerMode:
+      if (!parse_power_mode(step.value)) return std::unexpected("invalid power mode");
+      return {};
+    case AutomationActionKind::FanMaxSpeed:
+    case AutomationActionKind::ConservationMode:
+    case AutomationActionKind::RapidCharge:
+    case AutomationActionKind::OvernightCharge:
+    case AutomationActionKind::DisplayHdr:
+    case AutomationActionKind::Overdrive:
+    case AutomationActionKind::HybridMode:
+    case AutomationActionKind::FnLock:
+    case AutomationActionKind::TouchpadLock:
+    case AutomationActionKind::CameraPower:
+    case AutomationActionKind::UsbCharging:
+    case AutomationActionKind::PowerLed:
+    case AutomationActionKind::SpeakerMute:
+    case AutomationActionKind::MicrophoneMute:
+    case AutomationActionKind::Wifi:
+    case AutomationActionKind::AirplaneMode:
+      if (!parse_on_off(step.value)) return std::unexpected("expected on/off value");
+      return {};
+    case AutomationActionKind::DisplayRefreshRate:
+      if (!parse_strict_int(step.value, 24, 1000)) return std::unexpected("refresh rate must be 24..1000 Hz");
+      return {};
+    case AutomationActionKind::DisplayResolution:
+      if (!is_valid_resolution_str(step.value)) return std::unexpected("resolution must be WIDTHxHEIGHT");
+      return {};
+    case AutomationActionKind::DisplayBrightness:
+      if (!parse_strict_int(step.value, 1, 100)) return std::unexpected("brightness must be 1..100");
+      return {};
+    case AutomationActionKind::SpeakerVolume:
+      if (!parse_strict_int(step.value, 0, 100)) return std::unexpected("volume must be 0..100");
+      return {};
+    case AutomationActionKind::KbdPreset: {
+      const auto low = to_lower_ascii(trim_view(step.value));
+      if (low != "off" && low != "low" && low != "high") {
+        return std::unexpected("kbd preset must be off, low, or high");
+      }
+      return {};
+    }
+    case AutomationActionKind::KbdBrightness:
+      if (!parse_strict_int(step.value, 0, 255)) return std::unexpected("kbd brightness must be 0..255");
+      return {};
+    case AutomationActionKind::KbdRgbZones:
+      if (!is_valid_rgb_zones_str(step.value)) {
+        return std::unexpected("kbd rgb zones must be 4 comma-separated RRGGBB hex colors");
+      }
+      return {};
+    case AutomationActionKind::Delay:
+      if (!parse_strict_int(step.value, 1, 3600)) return std::unexpected("delay must be 1..3600 seconds");
+      return {};
+    case AutomationActionKind::Macro:
+      if (step.value.empty() || step.value.find('/') != std::string::npos ||
+          step.value.find("..") != std::string::npos) {
+        return std::unexpected("invalid macro id");
+      }
+      return {};
+    case AutomationActionKind::CloseApp:
+      if (step.value.empty() || step.value.find('/') != std::string::npos ||
+          step.value.find("..") != std::string::npos) {
+        return std::unexpected("close_app requires a bare process name");
+      }
+      return {};
+    case AutomationActionKind::RunScript:
+    case AutomationActionKind::PlaySound:
+      if (step.value.empty() || step.value.front() != '/' ||
+          step.value.find("..") != std::string::npos) {
+        return std::unexpected("script/sound path must be an absolute path without '..'");
+      }
+      return {};
+    case AutomationActionKind::Notification:
+      if (trim_view(step.value).empty()) return std::unexpected("notification text cannot be empty");
+      return {};
+    case AutomationActionKind::DisplayTurnOff:
+    case AutomationActionKind::DisplayTurnOn:
+    case AutomationActionKind::DeactivateGpuKillApps:
+    case AutomationActionKind::ShowApp:
+      return {};
+  }
+  return std::unexpected("unknown automation action kind");
+}
+
+std::expected<void, std::string> validate_automation_rule(const AutomationRule& rule) {
+  if (trim_view(rule.name).empty() || rule.name.size() > 64 || !is_safe_control_free(rule.name)) {
+    return std::unexpected("rule name must be 1..64 printable characters");
+  }
+  if (!is_safe_control_free(rule.id) || rule.id.size() > 64) {
+    return std::unexpected("invalid rule id");
+  }
+  if (rule.steps.empty() || rule.steps.size() > 32) {
+    return std::unexpected("rule must contain 1..32 steps");
+  }
+  if (rule.trigger == AutomationTriggerKind::BatteryBelow ||
+      rule.trigger == AutomationTriggerKind::BatteryAbove) {
+    if (rule.battery_pct < 0 || rule.battery_pct > 100) {
+      return std::unexpected("battery threshold must be 0..100");
+    }
+  }
+  if (rule.trigger == AutomationTriggerKind::Time) {
+    if (!parse_hhmm(rule.time_start)) return std::unexpected("invalid time_start (expected HH:MM)");
+  }
+  if (rule.trigger == AutomationTriggerKind::TimeRange) {
+    if (!parse_hhmm(rule.time_start) || !parse_hhmm(rule.time_end) || rule.time_start == rule.time_end) {
+      return std::unexpected("time range requires distinct valid HH:MM bounds");
+    }
+  }
+  if (rule.trigger == AutomationTriggerKind::Periodic &&
+      (rule.periodic_minutes < 1 || rule.periodic_minutes > 1440)) {
+    return std::unexpected("periodic interval must be 1..1440 minutes");
+  }
+  if (rule.trigger == AutomationTriggerKind::UserInactivity &&
+      (rule.inactivity_minutes < 1 || rule.inactivity_minutes > 240)) {
+    return std::unexpected("inactivity timeout must be 1..240 minutes");
+  }
+  if ((rule.trigger == AutomationTriggerKind::ProcessStarted ||
+       rule.trigger == AutomationTriggerKind::ProcessExited) &&
+      (trim_view(rule.target_name).empty() || rule.target_name.find('/') != std::string::npos)) {
+    return std::unexpected("process trigger requires a bare executable name");
+  }
+  for (const auto& step : rule.steps) {
+    if (auto ok = validate_automation_step(step); !ok) return ok;
+  }
+  return {};
+}
+
+std::string to_json(const AutomationRule& rule) {
+  std::string out = std::format(
+      "{{\"id\":\"{}\",\"name\":\"{}\",\"enabled\":{},\"trigger\":\"{}\",\"battery_pct\":{},"
+      "\"time_start\":\"{}\",\"time_end\":\"{}\",\"periodic_minutes\":{},\"inactivity_minutes\":{},"
+      "\"target_name\":\"{}\",\"trigger_mode\":\"{}\",\"steps\":[",
+      json_escape(rule.id), json_escape(rule.name), rule.enabled ? "true" : "false",
+      to_string(rule.trigger), rule.battery_pct, json_escape(rule.time_start),
+      json_escape(rule.time_end), rule.periodic_minutes, rule.inactivity_minutes,
+      json_escape(rule.target_name), to_string(rule.trigger_mode));
+  for (std::size_t i = 0; i < rule.steps.size(); ++i) {
+    if (i > 0) out += ",";
+    const auto& s = rule.steps[i];
+    out += std::format(
+        "{{\"kind\":\"{}\",\"value\":\"{}\",\"args\":\"{}\",\"wait\":{},\"silent\":{}}}",
+        to_string(s.kind), json_escape(s.value), json_escape(s.args),
+        s.wait_for_exit ? "true" : "false", s.silent ? "true" : "false");
+  }
+  out += "]}";
+  return out;
 }
 
 }  // namespace llt

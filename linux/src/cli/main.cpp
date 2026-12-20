@@ -5,7 +5,9 @@
 
 #include <charconv>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string_view>
 
 namespace {
@@ -25,7 +27,253 @@ void print_usage() {
       << "  set <fn-lock|touchpad|camera|usb-charging|overdrive> <on|off>\n"
       << "  kbd [off|low|high|0..255]                         Get or set keyboard backlight\n"
       << "  kbd rgb <z0> <z1> <z2> <z3>                       Set 4-zone RRGGBB hex colors\n"
-      << "  fans [--json]                                     Show temperatures, fan RPMs, curves\n";
+      << "  fans [--json]                                     Show temperatures, fan RPMs, curves\n"
+      << "  script [-e <code> | -f <file> | --vars | --reset] [--session <id>]\n"
+      << "                                                    Stateful LLT script session / REPL\n"
+      << "  macro [status | stop]                             Query or stop daemon global macro engine\n"
+      << "  smart-fn [get | set <0|1|2|3>]                    Query or set daemon global Smart Fn Lock\n";
+}
+
+std::string json_get_string(std::string_view json, std::string_view key) {
+  const std::string needle = std::format("\"{}\":\"", key);
+  const auto pos = json.find(needle);
+  if (pos == std::string_view::npos) return {};
+  std::string out;
+  bool esc = false;
+  for (std::size_t i = pos + needle.size(); i < json.size(); ++i) {
+    const char c = json[i];
+    if (esc) {
+      if (c == 'n') out.push_back('\n');
+      else if (c == 't') out.push_back('\t');
+      else if (c == 'r') out.push_back('\r');
+      else out.push_back(c);
+      esc = false;
+      continue;
+    }
+    if (c == '\\') {
+      esc = true;
+      continue;
+    }
+    if (c == '"') break;
+    out.push_back(c);
+  }
+  return out;
+}
+
+int eval_script_code(const llt::IpcClient& ipc, bool use_daemon, const std::string& session_id,
+                     llt::ScriptSession& local_session, const llt::SysfsBackend& sysfs,
+                     std::string_view code, bool raw_json) {
+  if (use_daemon) {
+    const std::string req =
+        std::format("SCRIPT_EVAL {} {}", session_id, llt::base64url_encode(code));
+    const auto resp = ipc.send_raw(req);
+    if (!resp) {
+      std::cerr << "Error: " << resp.error() << "\n";
+      return 1;
+    }
+    if (raw_json) {
+      std::cout << *resp << "\n";
+      return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
+    const std::string out = json_get_string(*resp, "output");
+    if (!out.empty()) {
+      std::cout << out << "\n";
+    }
+    if (resp->find("\"ok\":true") == std::string::npos) {
+      std::cerr << "Error: " << json_get_string(*resp, "error") << "\n";
+      return 1;
+    }
+    const std::string val = json_get_string(*resp, "value");
+    if (!val.empty() && val != out) {
+      std::cout << "=> " << val << "\n";
+    }
+    return 0;
+  }
+
+  const auto res = llt::evaluate_script(local_session, code, sysfs, true);
+  if (raw_json) {
+    std::cout << llt::script_eval_result_to_json(session_id, res) << "\n";
+    return res.ok ? 0 : 1;
+  }
+  if (!res.output.empty()) {
+    std::cout << res.output << "\n";
+  }
+  if (!res.ok) {
+    std::cerr << "Error [line " << res.error_line << "]: " << res.error << "\n";
+    return 1;
+  }
+  if (!res.value.empty() && res.value != res.output) {
+    std::cout << "=> " << res.value << "\n";
+  }
+  return 0;
+}
+
+int handle_script_command(int argc, char* argv[]) {
+  std::string session_id = "cli";
+  std::string eval_code;
+  std::string script_file;
+  bool has_eval = false;
+  bool has_file = false;
+  bool do_reset = false;
+  bool do_vars = false;
+  bool raw_json = false;
+
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--session" && i + 1 < argc) {
+      session_id = argv[++i];
+    } else if ((arg == "-e" || arg == "--eval") && i + 1 < argc) {
+      has_eval = true;
+      eval_code = argv[++i];
+    } else if ((arg == "-f" || arg == "--file") && i + 1 < argc) {
+      has_file = true;
+      script_file = argv[++i];
+    } else if (arg == "--reset") {
+      do_reset = true;
+    } else if (arg == "--vars") {
+      do_vars = true;
+    } else if (arg == "--json") {
+      raw_json = true;
+    } else {
+      std::cerr << "Unknown script option: " << arg << "\n";
+      return 2;
+    }
+  }
+
+  if (!llt::is_valid_session_id(session_id)) {
+    std::cerr << "Invalid session id '" << session_id << "' (expected [a-zA-Z0-9_-]{1,32})\n";
+    return 2;
+  }
+
+  const llt::IpcClient ipc;
+  const llt::SysfsBackend sysfs;
+  const bool use_daemon = ipc.is_daemon_reachable();
+  llt::ScriptSession local_session;
+
+  if (do_reset) {
+    if (!use_daemon) {
+      std::cout << "{\"ok\":true,\"session\":\"" << llt::json_escape(session_id)
+                << "\",\"reset\":true,\"vars\":{}}\n";
+      return 0;
+    }
+    const auto resp = ipc.send_raw("SCRIPT_RESET " + session_id);
+    if (!resp) {
+      std::cerr << "Error: " << resp.error() << "\n";
+      return 1;
+    }
+    std::cout << *resp << "\n";
+    return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+  }
+
+  if (do_vars) {
+    if (!use_daemon) {
+      std::cout << "{\"ok\":true,\"session\":\"" << llt::json_escape(session_id)
+                << "\",\"vars\":{}}\n";
+      return 0;
+    }
+    const auto resp = ipc.send_raw("SCRIPT_VARS " + session_id);
+    if (!resp) {
+      std::cerr << "Error: " << resp.error() << "\n";
+      return 1;
+    }
+    std::cout << *resp << "\n";
+    return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+  }
+
+  if (has_eval) {
+    return eval_script_code(ipc, use_daemon, session_id, local_session, sysfs, eval_code, raw_json);
+  }
+
+  if (has_file) {
+    std::ifstream ifs(script_file);
+    if (!ifs.is_open()) {
+      std::cerr << "Error: cannot open script file '" << script_file << "'\n";
+      return 1;
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return eval_script_code(ipc, use_daemon, session_id, local_session, sysfs, ss.str(), raw_json);
+  }
+
+  // Interactive stateful REPL
+  std::cout << "Lenovo Legion Toolkit Script Console (session=" << session_id
+            << ", backend=" << (use_daemon ? "daemon" : "local-sysfs") << ")\n"
+            << "Type 'help' for objects/commands, ':vars', ':reset', or ':quit'.\n";
+  std::string buffer;
+  std::string line;
+  while (true) {
+    std::cout << (buffer.empty() ? "llt> " : "...> ") << std::flush;
+    if (!std::getline(std::cin, line)) {
+      break;
+    }
+    if (buffer.empty()) {
+      if (line == ":quit" || line == ":exit" || line == "exit" || line == "quit") {
+        break;
+      }
+      if (line == ":reset") {
+        if (use_daemon) {
+          const auto r = ipc.send_raw("SCRIPT_RESET " + session_id);
+          std::cout << (r ? *r : r.error()) << "\n";
+        } else {
+          local_session.reset();
+          std::cout << "session reset\n";
+        }
+        continue;
+      }
+      if (line == ":vars") {
+        if (use_daemon) {
+          const auto r = ipc.send_raw("SCRIPT_VARS " + session_id);
+          std::cout << (r ? *r : r.error()) << "\n";
+        } else {
+          std::cout << local_session.vars_json() << "\n";
+        }
+        continue;
+      }
+      if (line == ":help") {
+        line = "help";
+      }
+    }
+    if (!buffer.empty()) buffer.push_back('\n');
+    buffer += line;
+
+    // Simple multi-line continuation for open braces/parens or trailing backslash
+    int braces = 0;
+    int parens = 0;
+    bool in_q = false;
+    char qch = '\0';
+    for (std::size_t k = 0; k < buffer.size(); ++k) {
+      const char ch = buffer[k];
+      if (in_q) {
+        if (ch == '\\' && k + 1 < buffer.size()) {
+          ++k;
+          continue;
+        }
+        if (ch == qch) in_q = false;
+      } else if (ch == '"' || ch == '\'') {
+        in_q = true;
+        qch = ch;
+      } else if (ch == '{') {
+        ++braces;
+      } else if (ch == '}') {
+        --braces;
+      } else if (ch == '(') {
+        ++parens;
+      } else if (ch == ')') {
+        --parens;
+      }
+    }
+    if (!buffer.empty() && buffer.back() == '\\') {
+      buffer.pop_back();
+      continue;
+    }
+    if (braces > 0 || parens > 0) {
+      continue;
+    }
+    if (buffer.empty()) continue;
+    (void)eval_script_code(ipc, use_daemon, session_id, local_session, sysfs, buffer, raw_json);
+    buffer.clear();
+  }
+  return 0;
 }
 
 std::optional<int> parse_int_range(std::string_view sv, int min_v, int max_v) {
@@ -359,6 +607,65 @@ int main(int argc, char* argv[]) {
       return 0;
     }
     std::cerr << "Invalid kbd argument '" << arg << "'. Expected off|low|high|0..255\n";
+    return 2;
+  }
+
+  if (cmd == "script") {
+    return handle_script_command(argc, argv);
+  }
+
+  if (cmd == "macro") {
+    const llt::IpcClient ipc;
+    const std::string_view sub = (argc >= 3) ? std::string_view(argv[2]) : "status";
+    if (sub == "status") {
+      const auto resp = ipc.send_raw("MACRO_STATUS");
+      if (!resp) {
+        std::cerr << "Error: " << resp.error() << "\n";
+        return 1;
+      }
+      std::cout << *resp << "\n";
+      return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
+    if (sub == "stop") {
+      const auto resp = ipc.send_raw("MACRO_STOP");
+      if (!resp) {
+        std::cerr << "Error: " << resp.error() << "\n";
+        return 1;
+      }
+      std::cout << *resp << "\n";
+      return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
+    std::cerr << "Usage: legion-toolkit-cli macro [status | stop]\n";
+    return 2;
+  }
+
+  if (cmd == "smart-fn") {
+    const llt::IpcClient ipc;
+    const std::string_view sub = (argc >= 3) ? std::string_view(argv[2]) : "get";
+    if (sub == "get") {
+      const auto resp = ipc.send_raw("GET_SMART_FN");
+      if (!resp) {
+        std::cerr << "Error: " << resp.error() << "\n";
+        return 1;
+      }
+      std::cout << *resp << "\n";
+      return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
+    if (sub == "set" && argc == 4) {
+      const auto mode = parse_int_range(argv[3], 0, 3);
+      if (!mode) {
+        std::cerr << "Invalid smart-fn mode '" << argv[3] << "'. Expected: 0|1|2|3\n";
+        return 2;
+      }
+      const auto resp = ipc.send_raw(std::format("SET_SMART_FN {}", *mode));
+      if (!resp) {
+        std::cerr << "Error: " << resp.error() << "\n";
+        return 1;
+      }
+      std::cout << *resp << "\n";
+      return resp->find("\"ok\":true") != std::string::npos ? 0 : 1;
+    }
+    std::cerr << "Usage: legion-toolkit-cli smart-fn [get | set <0|1|2|3>]\n";
     return 2;
   }
 

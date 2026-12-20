@@ -292,6 +292,16 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
   ui::Card discrete(gpu, "独立显卡"), overclock(gpu, "显卡超频");
   discrete.icon(2);
   overclock.icon(7);
+  auto* statusDot = new QLabel;
+  statusDot->setFixedSize(10, 10);
+  statusDot->setStyleSheet("background:#888;border-radius:5px;");
+  auto* statusText = ui::label("未识别", "sub");
+  statusText->setStyleSheet("font-size:13px;font-weight:600;");
+  auto* badge = new QHBoxLayout;
+  badge->setSpacing(6);
+  badge->addWidget(statusDot);
+  badge->addWidget(statusText);
+  discrete.row->addLayout(badge);
   auto* info = discrete.add(new QPushButton("管理"));
   auto* stop = discrete.add(new QPushButton("停用"));
   auto* config = overclock.add(new QPushButton("频率设置"));
@@ -340,7 +350,8 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
     const auto slot = state->slot;
     if (state->active()) clocks(config, slot, settings);
   });
-  return [state, stop, config, discrete, overclock, isolated, previous](const llt::SystemSnapshot& s) {
+  return [state, stop, config, discrete, overclock, isolated, previous, statusDot,
+          statusText](const llt::SystemSnapshot& s) {
     *state = State{};
     state->snapshot = s.gpu;
     static const QRegularExpression pci("^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]$");
@@ -362,18 +373,30 @@ inline std::function<void(const llt::SystemSnapshot&)> addGpuSettings(QVBoxLayou
     stop->setText(undo ? "撤销休眠策略" : "停用");
     stop->setEnabled(undo || state->canSleep());
     config->setEnabled(active);
-    if (state->path.isEmpty())
+    auto setBadge = [&](const QString& color, const QString& label) {
+      statusDot->setStyleSheet("background:" + color + ";border-radius:5px;");
+      statusText->setText(label);
+    };
+    if (state->path.isEmpty()) {
+      setBadge("#888888", "未识别");
       discrete.hint("未识别到可控制的单张 NVIDIA 独显");
-    else if (!active)
-      discrete.hint(read(state->path + "/power/runtime_status") == "suspended" ? "已休眠" : "设备状态不可用");
-    else if (!s.gpu.blockers.empty())
-      discrete.hint("使用中，请先关闭占用独显的应用。");
-    else if (state->blocked)
+    } else if (!active) {
+      const bool suspended = read(state->path + "/power/runtime_status") == "suspended";
+      setBadge(suspended ? "#e0533c" : "#888888", suspended ? "已休眠" : "不可用");
+      discrete.hint(suspended ? "已休眠（低功耗）" : "设备状态不可用");
+    } else if (!s.gpu.blockers.empty()) {
+      setBadge("#f0a020", "运行中");
+      discrete.hint(QString("使用中（%1 个进程），请先关闭占用独显的应用。").arg(s.gpu.blockers.size()));
+    } else if (state->blocked) {
+      setBadge("#2ea043", "已启用");
       discrete.hint("停用需要混合模式和集成显卡。");
-    else if (read(state->path + "/power/control") == "auto")
+    } else if (read(state->path + "/power/control") == "auto") {
+      setBadge("#2ea043", "等待休眠");
       discrete.hint("已启用自动休眠，当前仍在运行。");
-    else
+    } else {
+      setBadge("#2ea043", "已启用");
       discrete.hint(stop->isEnabled() ? "允许空闲独显自动休眠。" : "当前接口不允许更改电源策略。");
+    }
     overclock.hint(active ? "读取 NVIDIA 驱动提供的频率范围。" : "需要活动的 NVIDIA 独显和 NVML 驱动。");
   };
 }

@@ -160,11 +160,127 @@ struct SystemSnapshot {
   std::vector<PowerLimitAttribute> power_limits;
 };
 
+enum class AutomationTriggerKind : std::uint8_t {
+  Manual = 0,
+  Startup,
+  AcConnected,
+  AcDisconnected,
+  LowWattageAcConnected,
+  BatteryBelow,
+  BatteryAbove,
+  Time,
+  TimeRange,
+  Periodic,
+  ExternalDisplayConnected,
+  ExternalDisplayDisconnected,
+  ProcessStarted,
+  ProcessExited,
+  GameStarted,
+  GameStopped,
+  PowerModeChanged,
+  HybridModeEnabled,
+  HybridModeDisabled,
+  SessionLocked,
+  SessionUnlocked,
+  Resume,
+  LidClosed,
+  LidOpened,
+  WifiConnected,
+  WifiDisconnected,
+  UserInactivity
+};
+
+enum class AutomationActionKind : std::uint8_t {
+  PowerMode = 0,
+  FanMaxSpeed,
+  ConservationMode,
+  RapidCharge,
+  OvernightCharge,
+  DisplayRefreshRate,
+  DisplayResolution,
+  DisplayHdr,
+  DisplayBrightness,
+  DisplayTurnOff,
+  DisplayTurnOn,
+  KbdPreset,
+  KbdBrightness,
+  KbdRgbZones,
+  Overdrive,
+  HybridMode,
+  DeactivateGpuKillApps,
+  FnLock,
+  TouchpadLock,
+  CameraPower,
+  UsbCharging,
+  PowerLed,
+  Macro,
+  CloseApp,
+  ShowApp,
+  RunScript,
+  Notification,
+  PlaySound,
+  SpeakerMute,
+  SpeakerVolume,
+  MicrophoneMute,
+  Wifi,
+  AirplaneMode,
+  Delay
+};
+
+struct AutomationStep {
+  AutomationActionKind kind{AutomationActionKind::Delay};
+  std::string value;
+  std::string args;
+  bool wait_for_exit{false};
+  bool silent{true};
+};
+
+struct AutomationRule {
+  std::string id;
+  std::string name;
+  bool enabled{true};
+  AutomationTriggerKind trigger{AutomationTriggerKind::Manual};
+  int battery_pct{20};
+  std::string time_start;       // HH:MM
+  std::string time_end;         // HH:MM
+  int periodic_minutes{30};
+  int inactivity_minutes{10};
+  std::string target_name;      // process name, SSID, etc.
+  PowerMode trigger_mode{PowerMode::Balanced};
+  std::vector<AutomationStep> steps;
+};
+
 struct AutomationProfile {
   std::optional<PowerMode> power_mode;
   std::optional<int> kbd_brightness;
   std::optional<bool> overdrive;
   std::optional<bool> conservation_mode;
+  // Extended Linux-feasible automation profile fields (all optional for backward compat)
+  std::optional<bool> rapid_charge;
+  std::optional<bool> overnight_charge;
+  std::optional<bool> fn_lock;
+  std::optional<bool> touchpad;
+  std::optional<bool> camera_power;
+  std::optional<bool> usb_charging;
+  std::optional<bool> power_led;
+  std::optional<bool> fan_max_speed;
+  std::optional<std::array<RgbColor, 4>> kbd_rgb_zones;
+  std::optional<bool> gpu_hybrid_mode;
+  std::optional<bool> gpu_kill_apps;
+  std::optional<int> display_refresh_hz;
+  std::optional<std::string> display_resolution;
+  std::optional<bool> display_hdr;
+  std::optional<bool> display_turn_off;
+  std::optional<int> display_brightness;
+  std::optional<bool> audio_mute;
+  std::optional<int> audio_volume;
+  std::optional<bool> mic_mute;
+  std::optional<bool> wifi;
+  std::optional<bool> airplane_mode;
+  std::optional<std::string> macro_id;
+  std::optional<std::string> notification_text;
+  std::optional<std::string> script_path;
+  std::optional<std::string> script_args;
 };
 
 struct AutomationConfig {
@@ -172,6 +288,7 @@ struct AutomationConfig {
   int poll_interval_ms{2000};
   AutomationProfile on_ac;
   AutomationProfile on_battery;
+  std::vector<AutomationRule> rules;
   std::string loaded_from;
 };
 
@@ -181,6 +298,14 @@ struct AutomationConfig {
 [[nodiscard]] std::string_view to_string(HardwareSwitch sw) noexcept;
 [[nodiscard]] std::string_view to_cli_name(HardwareSwitch sw) noexcept;
 [[nodiscard]] std::optional<HardwareSwitch> parse_hardware_switch(std::string_view text) noexcept;
+
+[[nodiscard]] std::string_view to_string(AutomationTriggerKind kind) noexcept;
+[[nodiscard]] std::optional<AutomationTriggerKind> parse_automation_trigger(std::string_view text) noexcept;
+[[nodiscard]] std::string_view to_string(AutomationActionKind kind) noexcept;
+[[nodiscard]] std::optional<AutomationActionKind> parse_automation_action(std::string_view text) noexcept;
+[[nodiscard]] std::expected<void, std::string> validate_automation_step(const AutomationStep& step);
+[[nodiscard]] std::expected<void, std::string> validate_automation_rule(const AutomationRule& rule);
+[[nodiscard]] std::string to_json(const AutomationRule& rule);
 
 [[nodiscard]] std::optional<bool> parse_on_off(std::string_view text) noexcept;
 [[nodiscard]] bool is_valid_power_limit_attr_name(std::string_view name) noexcept;

@@ -164,13 +164,13 @@ void updateSettings(QVBoxLayout* v, QSettings& settings, bool test) {
   Card check(v, "检查更新", "当前版本 " LLT_VERSION);
   check.icon(6);
   auto* run = check.add(new QPushButton("检查"));
+  run->setMinimumWidth(96);
   Card method(v, "更新方式", "APT 使用本机软件包索引，GitHub 仅匹配 amd64 DEB。");
   auto* source = choice(method, settings, "updates/source", {"APT", "GitHub"});
-  Card channel(v, "更新通道");
-  auto* stable = choice(channel, settings, "updates/channel", {"稳定版", "包括预发布版"});
-  auto adjust = [=] { channel.box->setVisible(source->currentIndex() == 1); };
-  adjust();
-  QObject::connect(source, &QComboBox::currentIndexChanged, source, adjust);
+  Card channel(v, "更新通道", "选择稳定版、测试版或开发版发布渠道。");
+  channel.icon(4);
+  auto* stable = choice(channel, settings, "updates/channel", {"稳定版", "测试版", "开发版"});
+  channel.box->setVisible(true);
   auto* period = choice(Card(v, "检查频率", "自动检查只在工具箱运行时执行。"), settings, "updates/period",
                         {"从不", "每次启动", "每天", "每周"});
   auto inspect = [=, &settings] {
@@ -186,8 +186,8 @@ void updateSettings(QVBoxLayout* v, QSettings& settings, bool test) {
     } else {
       command(check, "/usr/bin/curl",
               {"-fsS", "--max-time", "15", "https://api.github.com/repos/zybin7890/LenovoLegionToolkit/releases"},
-              [check, pre = stable->currentIndex() == 1](QByteArray bytes) {
-                auto ver = release(bytes, pre);
+              [check, stable](QByteArray bytes) {
+                auto ver = release(bytes, stable->currentIndex() >= 1);
                 check.hint(ver.isEmpty() ? "所选通道尚未发布 amd64 DEB。"
                                          : "已发布版本  " + ver + "    当前版本  " LLT_VERSION);
               });
@@ -215,6 +215,7 @@ void softwareControls(QVBoxLayout* v, bool isolated) {
   status.icon(16);
   for (auto unit : QStringList{"power-profiles-daemon", "tlp", "tuned", "legiond"}) {
     Card service(v, unit);
+    service.icon(15);
     auto* action = service.add(new QPushButton("检查"));
     auto probe = [=] {
       command(service, "/usr/bin/systemctl", {"show", unit + ".service", "-p", "LoadState", "-p", "ActiveState"},
@@ -312,12 +313,19 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
     }
   });
   Card cli(integrations, "命令行接口", "通过本地命令行获取状态，设备写入仍受系统服务权限控制。");
+  cli.icon(16);
   const auto tool = QStandardPaths::findExecutable("llt");
   button(cli, "复制命令", [=] {
     QApplication::clipboard()->setText("llt status --json");
     cli.hint("已复制 llt status --json");
   });
-  Card(integrations, "命令行搜索路径", tool.isEmpty() ? "未在 PATH 中找到 llt" : tool);
+  Card cliPath(integrations, "命令行搜索路径", tool.isEmpty() ? "未在 PATH 中找到 llt（默认位于 /usr/bin/llt）" : tool);
+  cliPath.icon(12);
+  button(cliPath, "复制路径", [=] {
+    const auto p = tool.isEmpty() ? QString("/usr/bin/llt") : tool;
+    QApplication::clipboard()->setText(p);
+    cliPath.hint("已复制 " + p);
+  });
   return [=, ac = std::optional<bool>{}, last = -1](const llt::SystemSnapshot& snap) mutable {
     hwinfo(snap);
     lock->setEnabled(!isolated && snap.switches.fn_lock.has_value());

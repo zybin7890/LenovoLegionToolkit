@@ -161,6 +161,24 @@ int main() {
   LLT_CHECK(run_cli({"set", "unknown_switch", "on"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
   LLT_CHECK(run_cli({"kbd", "999"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
 
+  // Stateful script console, macro status, and smart-fn CLI tests
+  const auto sc1 = run_cli({"script", "--session", "tcli", "-e", "var c = Battery.Capacity(); Print(c);"},
+                           env.sysfs, env.procfs, sock_path);
+  LLT_CHECK(sc1.exit_code == 0 && sc1.output.find("78") != std::string::npos);
+  const auto sc2 = run_cli({"script", "--session", "tcli", "-e", "c + 2"},
+                           env.sysfs, env.procfs, sock_path);
+  LLT_CHECK(sc2.exit_code == 0 && sc2.output.find("80") != std::string::npos);
+  const auto sc_vars = run_cli({"script", "--session", "tcli", "--vars"},
+                               env.sysfs, env.procfs, sock_path);
+  LLT_CHECK(sc_vars.exit_code == 0 && sc_vars.output.find("\"c\":\"78\"") != std::string::npos);
+  LLT_CHECK(run_cli({"script", "--session", "tcli", "--reset"},
+                    env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(run_cli({"script", "--session", "tcli", "-e", "c"},
+                    env.sysfs, env.procfs, sock_path).exit_code != 0);
+  LLT_CHECK(run_cli({"macro", "status"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(run_cli({"smart-fn", "get"}, env.sysfs, env.procfs, sock_path).exit_code == 0);
+  LLT_CHECK(run_cli({"smart-fn", "set", "9"}, env.sysfs, env.procfs, sock_path).exit_code != 0);
+
   ::kill(dpid, SIGTERM);
   int st = 0;
   ::waitpid(dpid, &st, 0);

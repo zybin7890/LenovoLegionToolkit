@@ -270,7 +270,8 @@ bool decode(QByteArray bytes, Scene& result) {
   return true;
 }
 
-QColor sample(const Style& s, int id, QPointF pos, double seconds, const QImage& screen = {}) {
+QColor sample(const Style& s, int id, QPointF pos, double seconds, const QImage& screen = {},
+             QRectF screenBounds = {0, 0, 1, 1}) {
   constexpr double tau = 6.283185307179586;
   double t = seconds * s.speed / 12;
   if (!s.smooth) t = std::floor(t * 12) / 12;
@@ -309,11 +310,14 @@ QColor sample(const Style& s, int id, QPointF pos, double seconds, const QImage&
     case 8:
       c = rainbow(u - t);
       break;
-    case 11:
+    case 11: {
+      const double sx = screenBounds.left() + std::clamp(x, 0., 1.) * screenBounds.width();
+      const double sy = screenBounds.top() + std::clamp(y, 0., 1.) * screenBounds.height();
       c = screen.isNull() ? QColor(Qt::black)
-                          : screen.pixelColor(int(std::clamp(x, 0., .999) * screen.width()),
-                                              int(std::clamp(y, 0., .999) * screen.height()));
+                          : screen.pixelColor(int(std::clamp(sx, 0., .999) * screen.width()),
+                                              int(std::clamp(sy, 0., .999) * screen.height()));
       break;
+    }
     case 9:
       c = rainbow(radius + std::atan2(y - .5, x - .5) / tau - t);
       break;
@@ -326,6 +330,7 @@ class Board : public QWidget {
  public:
   Scene scene;
   QImage screenFrame;
+  QRectF screenBounds{0, 0, 1, 1};
   int group = 0;
   Selection selected;
   std::array<QPointF, 311> positions;
@@ -368,7 +373,7 @@ class Board : public QWidget {
     p.setRenderHint(QPainter::Antialiasing);
     double t = clock.elapsed() / 1000.;
     boxes([&](int i, QRectF r, QString name) {
-      auto color = sample(scene[i], i, positions[i], t, screenFrame);
+      auto color = sample(scene[i], i, positions[i], t, screenFrame, screenBounds);
       p.setPen(QPen(selected[i] ? palette().color(QPalette::Text) : color, selected[i] ? 2 : 1));
       p.setBrush(color);
       p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 4, 4);
@@ -448,7 +453,7 @@ class Editor : public QWidget {
     std::vector<lighting::Color> frame;
     double t = board->clock.elapsed() / 1000.;
     for (int i = 0; i < 311; ++i) {
-      auto c = sample(applied[i], i, board->positions[i], t, board->screenFrame);
+      auto c = sample(applied[i], i, board->positions[i], t, board->screenFrame, board->screenBounds);
       frame.push_back({uint8_t(c.red()), uint8_t(c.green()), uint8_t(c.blue())});
     }
     worker.setFuture(QtConcurrent::run([d, frame = std::move(frame)] {
@@ -526,6 +531,15 @@ class Editor : public QWidget {
     auto* a = style.add(new QPushButton);
     auto* b = style.add(new QPushButton);
     auto* clear = style.add(new QPushButton("清空所选颜色"));
+    auto* bounds = style.add(new QComboBox);
+    bounds->addItems({"取色：全屏", "取色：底部", "取色：上部"});
+    bounds->hide();
+    connect(bounds, &QComboBox::currentIndexChanged, this, [this](int i) {
+      board->screenBounds = i == 1 ? QRectF(0, 0.65, 1, 0.35)
+                            : i == 2 ? QRectF(0, 0, 1, 0.35)
+                                     : QRectF(0, 0, 1, 1);
+      board->update();
+    });
     auto* share = new QPushButton("选择屏幕");
     share->hide();
     share->setEnabled(!test);
@@ -556,12 +570,15 @@ class Editor : public QWidget {
     auto* save = new QPushButton("保存");
     auto* load = new QPushButton("导入");
     auto* exportFile = new QPushButton("导出");
+    apply->setObjectName("primary");
     for (auto button : {share, save, load, exportFile, apply, stop}) actions->addWidget(button);
     decode(QSettings().value("lighting/lampArray").toByteArray(), board->scene);
     board->changed = [=, this] {
       board->update();
       if (capture && !usesScreen(board->scene) && !(active && usesScreen(applied))) capture->stop("已停止取色");
-      share->setVisible(capture || usesScreen(board->scene));
+      const bool screenActive = capture || usesScreen(board->scene);
+      share->setVisible(screenActive);
+      bounds->setVisible(screenActive);
       auto count = board->selected.count();
       style.box->setEnabled(count);
       params.box->setEnabled(count);
@@ -727,7 +744,9 @@ bool lampEditorSelfTest() {
   QImage frame(32, 18, QImage::Format_RGB888);
   frame.fill(Qt::black);
   frame.setPixelColor(31, 17, Qt::green);
-  if (sample(a[1], 1, {1, 1}, 0, frame) != Qt::green || sample(a[1], 1, {}, 0) != Qt::black ||
+  if (sample(a[1], 1, {1, 1}, 0, frame) != Qt::green ||
+      sample(a[1], 1, {0, 0}, 0, frame, {0, 0.5, 1, 0.5}) != Qt::black ||
+      sample(a[1], 1, {}, 0) != Qt::black ||
       sample(a[0], 0, {}, 1) != Qt::red)
     return false;
   a[255].brightness = 0;

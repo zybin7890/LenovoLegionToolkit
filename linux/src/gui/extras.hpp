@@ -1,7 +1,11 @@
 #pragma once
 #include "widgets.hpp"
+#include "llt/ipc.hpp"
 #include <KGlobalAccel>
 #include <QAction>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequenceEdit>
 #include <QProcess>
 #include <QStandardPaths>
@@ -24,6 +28,7 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <functional>
+#include <format>
 #include <QLineEdit>
 #include <QSet>
 #include <QSettings>
@@ -63,9 +68,97 @@ inline QList<Step> parse(const QVariantList& rows) {
   return held.isEmpty() ? steps : QList<Step>{};
 }
 
+struct DaemonMacroStatus {
+  bool daemon_ok{false};
+  bool evdev_ok{false};
+  bool uinput_ok{false};
+  bool recording{false};
+  bool playing{false};
+  int evdev_devices{0};
+  QString evdev_error;
+  QString uinput_error;
+};
+
+inline DaemonMacroStatus queryDaemonStatus() {
+  DaemonMacroStatus st;
+  if (QCoreApplication::arguments().contains("--self-test")) {
+    st.evdev_error = "自检模式";
+    st.uinput_error = "自检模式";
+    return st;
+  }
+  const llt::IpcClient ipc;
+  const auto resp = ipc.send_raw("MACRO_STATUS");
+  if (!resp) {
+    const QString err = QString::fromStdString(resp.error());
+    st.evdev_error = "守护进程不可用: " + err;
+    st.uinput_error = "守护进程不可用: " + err;
+    return st;
+  }
+  const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(*resp));
+  if (!doc.isObject()) {
+    st.evdev_error = "守护进程响应无效";
+    st.uinput_error = "守护进程响应无效";
+    return st;
+  }
+  const auto obj = doc.object();
+  st.daemon_ok = obj.value("ok").toBool();
+  st.evdev_ok = obj.value("evdev_available").toBool();
+  st.uinput_ok = obj.value("uinput_available").toBool();
+  st.recording = obj.value("recording").toBool();
+  st.playing = obj.value("playing").toBool();
+  st.evdev_devices = obj.value("evdev_devices").toInt();
+  st.evdev_error = obj.value("evdev_error").toString();
+  st.uinput_error = obj.value("uinput_error").toString();
+  return st;
+}
+
+inline std::vector<llt::MacroEvent> toIpcEvents(const QList<Step>& steps) {
+  std::vector<llt::MacroEvent> out;
+  out.reserve(static_cast<std::size_t>(steps.size()));
+  for (const auto& s : steps) {
+    llt::MacroEvent e;
+    e.kind = static_cast<llt::MacroStepKind>(s.kind);
+    e.code = s.code;
+    e.down = s.down;
+    e.x = s.x;
+    e.y = s.y;
+    e.delay_ms = s.delay;
+    out.push_back(e);
+  }
+  return out;
+}
+
+inline QVariantMap daemonEventToMap(const QJsonObject& obj) {
+  const int kind = obj.value("kind").toInt();
+  const int key = obj.value("key").toInt();
+  const bool down = obj.value("down").toBool();
+  const int x = obj.value("x").toInt();
+  const int y = obj.value("y").toInt();
+  const int delay = obj.value("delay").toInt();
+  QString name;
+  if (kind == Wheel) {
+    name = x ? QString("水平滚轮 %1").arg(x) : QString("垂直滚轮 %1").arg(y);
+  } else if (kind == Motion) {
+    name = QString("Δ %1, %2").arg(x).arg(y);
+  } else if (kind == Button) {
+    const QStringList labels{"鼠标左键", "鼠标右键", "鼠标中键", "后退键", "前进键"};
+    const int idx = key - 272;
+    name = (idx >= 0 && idx < labels.size()) ? labels.at(idx) : QString("鼠标键 [%1]").arg(key);
+  } else {
+    name = QString("KEY [%1]").arg(key);
+  }
+  return QVariantMap{{"kind", kind}, {"key", key}, {"down", down}, {"name", name},
+                     {"x", x}, {"y", y}, {"delay", delay}};
+}
+
 class Editor final : public QDialog {
   QTableWidget *table = new QTableWidget(0, 3);
   QPushButton *record = new QPushButton("开始录制");
+  QCheckBox *globalCapture = new QCheckBox("全局录制 (守护进程 evdev，Wayland/X11)");
+  QLabel *globalStatus = ui::label("", "sub");
+  QTimer daemonPoll;
+  bool daemonRecording = false;
+  DaemonMacroStatus backendStatus;
   QElapsedTimer clock;
   QLabel *info = ui::label("仅在此窗口录制按键，按 Esc 停止。双击延迟可修改。请勿录入密码。", "sub");
 
@@ -123,8 +216,38 @@ class Editor final : public QDialog {
     table->scrollToBottom();
   }
 
+  void loadDaemonEvents(const QJsonArray& arr) {
+    table->setRowCount(0);
+    for (const auto& v : arr) {
+      if (v.isObject()) append(daemonEventToMap(v.toObject()));
+    }
+  }
+
+  void stopDaemonCapture() {
+    daemonPoll.stop();
+    if (!daemonRecording) return;
+    daemonRecording = false;
+    const llt::IpcClient ipc;
+    if (const auto resp = ipc.send_raw("MACRO_RECORD_STOP"); resp.has_value()) {
+      const auto obj = QJsonDocument::fromJson(QByteArray::fromStdString(*resp)).object();
+      if (obj.value("ok").toBool()) {
+        loadDaemonEvents(obj.value("events").toArray());
+        info->setText(QString("全局录制已停止，共捕获 %1 个事件。").arg(obj.value("count").toInt()));
+        return;
+      }
+    }
+    info->setText("全局录制已停止。");
+  }
+
   bool eventFilter(QObject *obj, QEvent *event) override {
     if (!record->isChecked()) return QDialog::eventFilter(obj, event);
+    if (daemonRecording) {
+      if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+        record->setChecked(false);
+        return true;
+      }
+      return false;
+    }
     if (obj == surface) return source->currentIndex() > 0 && pointer(event);
     if (event->type() == QEvent::FocusOut) record->setChecked(false);
     if (event->type() == QEvent::ShortcutOverride) {
@@ -168,6 +291,35 @@ class Editor final : public QDialog {
     source->addItems(sources);
     source->setCurrentIndex(settings.value("source",0).toInt());
     layout->addWidget(source);
+    backendStatus = queryDaemonStatus();
+    globalCapture->setEnabled(backendStatus.evdev_ok);
+    globalCapture->setChecked(backendStatus.evdev_ok);
+    globalStatus->setWordWrap(true);
+    globalStatus->setText(
+        backendStatus.evdev_ok
+            ? QString("守护进程 evdev 就绪（%1 个输入设备），可跨窗口全局录制。").arg(backendStatus.evdev_devices)
+            : QString("全局录制不可用（%1），将回退为窗口内录制。").arg(backendStatus.evdev_error));
+    layout->addWidget(globalCapture);
+    layout->addWidget(globalStatus);
+    daemonPoll.setInterval(150);
+    connect(&daemonPoll, &QTimer::timeout, this, [this] {
+      if (!daemonRecording) return;
+      const llt::IpcClient ipc;
+      const auto resp = ipc.send_raw("MACRO_RECORD_POLL");
+      if (!resp) {
+        stopDaemonCapture();
+        QSignalBlocker b(record);
+        record->setChecked(false);
+        record->setText("开始录制");
+        source->setEnabled(true);
+        globalCapture->setEnabled(backendStatus.evdev_ok);
+        return;
+      }
+      const auto obj = QJsonDocument::fromJson(QByteArray::fromStdString(*resp)).object();
+      if (obj.value("ok").toBool()) {
+        loadDaemonEvents(obj.value("events").toArray());
+      }
+    });
     surface->setObjectName("macroSurface");
     surface->installEventFilter(this);
     surface->setAlignment(Qt::AlignCenter);
@@ -193,8 +345,29 @@ class Editor final : public QDialog {
       tracking = false;
       scroll = {};
       source->setEnabled(!on);
-      surface->setVisible(on && source->currentIndex()>0);
+      globalCapture->setEnabled(!on && backendStatus.evdev_ok);
       clock.invalidate();
+      if (on && globalCapture->isChecked() && backendStatus.evdev_ok) {
+        surface->setVisible(false);
+        const char* src = source->currentIndex() == 0 ? "kbd" : "all";
+        const llt::IpcClient ipc;
+        const auto resp = ipc.send_raw(std::string("MACRO_RECORD_START ") + src);
+        if (!resp || resp->find("\"ok\":true") == std::string::npos) {
+          info->setText("启动全局录制失败，已回退为窗口内录制。");
+          surface->setVisible(source->currentIndex() > 0);
+          record->setFocus();
+          return;
+        }
+        daemonRecording = true;
+        info->setText("正在全局录制（Wayland/X11 均可切换窗口操作），点击停止录制或按 Esc 结束。");
+        daemonPoll.start();
+        return;
+      }
+      if (!on && daemonRecording) {
+        stopDaemonCapture();
+        return;
+      }
+      surface->setVisible(on && source->currentIndex()>0);
       if (on) record->setFocus();
     });
     auto *remove = new QPushButton("删除行");
@@ -212,8 +385,16 @@ class Editor final : public QDialog {
     tools->addWidget(ignore);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::rejected, this, [this] {
+      stopDaemonCapture();
+      reject();
+    });
     connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+      if (daemonRecording) {
+        stopDaemonCapture();
+        QSignalBlocker b(record);
+        record->setChecked(false);
+      }
       rows.clear();
       for (int i = 0; i < table->rowCount(); ++i) {
         auto row = table->item(i, 0)->data(Qt::UserRole).toMap();
@@ -229,6 +410,10 @@ class Editor final : public QDialog {
       accept();
     });
   }
+  void reject() override {
+    stopDaemonCapture();
+    QDialog::reject();
+  }
 };
 
 class Player final : public QObject {
@@ -240,9 +425,13 @@ class Player final : public QObject {
   QList<Step> steps;
   QSet<int> held;
   int repeat, position = 0;
+  bool ignoreDelay = false;
+  bool interruptOnOtherKey = false;
+  bool usingDaemonUinput = false;
   uint devices = 0;
   ui::Card card;
   QTimer timer;
+  QTimer daemonPoll;
   enum Stage { Create, Select, Start, Playing } stage = Create;
   bool ended = false;
 
@@ -327,23 +516,57 @@ class Player final : public QObject {
     steps = parse(settings.value("steps").toList());
     for (const auto& s : std::as_const(steps)) devices |= s.kind == Keyboard ? 1u : 2u;
     repeat = qBound(1, settings.value("repeat").toInt(), 100);
-    if (settings.value("ignore").toBool()) for (auto& s : steps) s.delay = 0;
+    ignoreDelay = settings.value("ignore").toBool();
+    interruptOnOtherKey = settings.value("interrupt").toBool();
+    if (ignoreDelay) for (auto& s : steps) s.delay = 0;
     timer.setSingleShot(true);
     connect(&timer, &QTimer::timeout, this, [this] {
       if (stage == Playing) play();
       else finish("授权超时");
     });
+    daemonPoll.setInterval(200);
+    connect(&daemonPoll, &QTimer::timeout, this, [this] {
+      if (ended || !usingDaemonUinput) return;
+      const auto st = queryDaemonStatus();
+      if (!st.daemon_ok) return finish("守护进程已断开");
+      if (!st.playing) finish("播放完成（守护进程 uinput）");
+    });
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { finish("已停止"); });
   }
   void begin() {
     if (steps.isEmpty()) return finish("宏数据无效");
-    card.hint("请在桌面授权窗口中确认所需的输入控制");
+    const auto st = queryDaemonStatus();
+    if (st.uinput_ok) {
+      const auto encoded = llt::base64url_encode(llt::encode_macro_events(toIpcEvents(steps)));
+      const auto cmd = std::format("MACRO_PLAY {} {} {} {}",
+                                   repeat, ignoreDelay ? 1 : 0,
+                                   interruptOnOtherKey ? 1 : 0, encoded);
+      const llt::IpcClient ipc;
+      const auto resp = ipc.send_raw(cmd);
+      if (resp && resp->find("\"ok\":true") != std::string::npos) {
+        usingDaemonUinput = true;
+        stage = Playing;
+        card.hint(interruptOnOtherKey ? "正在通过守护进程 uinput 回放（按其他键可中断）…"
+                                      : "正在通过守护进程 uinput 全局回放…");
+        daemonPoll.start();
+        return;
+      }
+      card.hint("守护进程 uinput 启动失败，回退至桌面授权回放。");
+    } else if (!st.uinput_error.isEmpty()) {
+      card.hint(QString("uinput 不可用（%1），回退至桌面授权窗口…").arg(st.uinput_error));
+    } else {
+      card.hint("请在桌面授权窗口中确认所需的输入控制");
+    }
     ask(Create, "CreateSession", {}, {{"session_handle_token", "llt_" + QUuid::createUuid().toString(QUuid::Id128)}});
   }
   void finish(QString text) {
     if (ended) return;
     ended = true;
     timer.stop();
+    daemonPoll.stop();
+    if (usingDaemonUinput) {
+      (void)llt::IpcClient().send_raw("MACRO_STOP");
+    }
     if (!request.isEmpty())
       bus.send(QDBusMessage::createMethodCall(service, request, "org.freedesktop.portal.Request", "Close"));
     if (!session.isEmpty()) {
@@ -447,7 +670,23 @@ inline void addRow(QVBoxLayout *v, QString id, bool live, std::function<void()> 
 inline void addCustom(QVBoxLayout *v, bool live) {
   auto *enabled = ui::Card(v, "启用", "宏需要 Lenovo Legion Toolkit 保持运行。").add(new ui::Toggle("启用宏"));
   enabled->setChecked(QSettings().value("macroEnabled", true).toBool());
-  v->addSpacing(24);
+  ui::Card backend(v, "全局输入后端 (Wayland/X11)", "正在检查守护进程 evdev / uinput 设备权限…");
+  auto *refreshBackend = backend.add(new QPushButton("刷新状态"));
+  auto updateBackend = [=](bool updateInterrupt = true, ui::Toggle* interruptToggle = nullptr) {
+    const auto st = queryDaemonStatus();
+    const QString evTxt = st.evdev_ok ? QString("evdev 录制就绪 (%1 设备)").arg(st.evdev_devices)
+                                      : QString("evdev 不可用 (%1)").arg(st.evdev_error);
+    const QString uiTxt = st.uinput_ok ? QString("uinput 回放就绪")
+                                       : QString("uinput 不可用 (%1)").arg(st.uinput_error);
+    backend.hint(evTxt + "  ·  " + uiTxt);
+    if (updateInterrupt && interruptToggle) {
+      interruptToggle->setEnabled(st.evdev_ok);
+      interruptToggle->setToolTip(st.evdev_ok ? "播放期间按下其他键盘按键可立即停止"
+                                              : "需要守护进程 evdev 权限；否则请再次按下绑定快捷键停止");
+    }
+    return st;
+  };
+  v->addSpacing(18);
   auto *area = new QWidget;
   v->addWidget(area);
   auto *body = new QHBoxLayout(area);
@@ -474,9 +713,12 @@ inline void addCustom(QVBoxLayout *v, bool live) {
   repeat->setMinimumWidth(166);
   auto *ignore = ui::Card(options,"◷    忽略延迟").add(new ui::Toggle("忽略延迟"));
   auto interrupt = ui::Card(options,"⇥    按下其他键时中断");
-  interrupt.add(new ui::Toggle("按下其他键时中断"));
-  interrupt.box->setEnabled(false);
-  interrupt.box->setToolTip("Wayland 下请再次按下绑定快捷键来停止播放");
+  auto *interruptToggle = interrupt.add(new ui::Toggle("按下其他键时中断"));
+  const auto initBackend = updateBackend(true, interruptToggle);
+  QObject::connect(refreshBackend, &QPushButton::clicked, area, [=] {
+    updateBackend(true, interruptToggle);
+  });
+  Q_UNUSED(initBackend);
   options->addSpacing(8);
   auto *source = ui::Card(options,"⚙    录制选项").add(new QComboBox);
   source->addItems(sources);
@@ -501,6 +743,8 @@ inline void addCustom(QVBoxLayout *v, bool live) {
       b->setToolTip(s.value(slotPath+"/title").toString());
     }
     ignore->setChecked(s.value(path()+"/ignore",false).toBool());
+    QSignalBlocker intrBlocker(interruptToggle);
+    interruptToggle->setChecked(s.value(path()+"/interrupt",false).toBool());
     record->setText(s.contains(path()+"/steps") ? "编辑录制" : "录制");
   };
   QObject::connect(group,&QButtonGroup::idClicked,area,load);
@@ -510,6 +754,7 @@ inline void addCustom(QVBoxLayout *v, bool live) {
     QSettings().setValue(path()+"/repeat", i<10 ? i+1 : repeat->itemData(i).toInt());
   });
   QObject::connect(ignore,&QCheckBox::toggled,area,[=](bool on){QSettings().setValue(path()+"/ignore",on);});
+  QObject::connect(interruptToggle,&QCheckBox::toggled,area,[=](bool on){QSettings().setValue(path()+"/interrupt",on);});
   area->setEnabled(enabled->isChecked());
   QObject::connect(enabled,&QCheckBox::toggled,area,[=](bool on){
     QSettings().setValue("macroEnabled",on);
@@ -580,8 +825,11 @@ inline bool macroSelfTest() {
   QVariantMap down{{"key", 30}, {"down", true}, {"delay", 0}};
   QVariantMap up{{"key", 30}, {"down", false}, {"delay", 55}};
   auto pair = parse({down, up});
+  const auto encoded = llt::encode_macro_events(macro_ui::toIpcEvents(pair));
+  const auto decoded = llt::decode_and_validate_macro_events(encoded);
   return pair.size() == 2 && pair.last().delay == 55 && parse({down}).isEmpty() &&
-         parse({up, down}).isEmpty() && parse({down, down, up}).isEmpty();
+         parse({up, down}).isEmpty() && parse({down, down, up}).isEmpty() &&
+         decoded.has_value() && decoded->size() == 2 && decoded->back().delay_ms == 55;
 }
 
 
