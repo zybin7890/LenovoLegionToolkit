@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <grp.h>
 #include <iostream>
 #include <linux/input.h>
 #include <sys/stat.h>
@@ -324,16 +325,18 @@ int main() {
     const auto deny_auto = aclient.send_raw("SET_AUTOMATION on 500 quiet - - - - - - -");
     LLT_CHECK(deny_auto && deny_auto->find("permission denied") != std::string::npos);
 
-    // Unprivileged peer can evaluate read-only scripts & query macro/smart-fn status,
-    // but must be rejected on mutating script calls, macro capture/play, and SET_SMART_FN.
+    // Unprivileged peer can query macro/smart-fn status,
+    // but must be rejected on SCRIPT_*, macro capture/play, and SET_SMART_FN.
     LLT_CHECK(aclient.send_raw("MACRO_STATUS")->find("\"ok\":true") != std::string::npos);
     LLT_CHECK(aclient.send_raw("GET_SMART_FN")->find("\"ok\":true") != std::string::npos);
     const auto ro_script = aclient.send_raw(
         "SCRIPT_EVAL ro1 " + llt::base64url_encode("PowerMode.Get()"));
-    LLT_CHECK(ro_script && ro_script->find("\"ok\":true") != std::string::npos);
+    LLT_CHECK(ro_script && ro_script->find("permission denied") != std::string::npos);
     const auto mut_script = aclient.send_raw(
         "SCRIPT_EVAL ro1 " + llt::base64url_encode("PowerMode.Set(\"quiet\")"));
     LLT_CHECK(mut_script && mut_script->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("SCRIPT_VARS ro1")->find("permission denied") != std::string::npos);
+    LLT_CHECK(aclient.send_raw("SCRIPT_RESET ro1")->find("permission denied") != std::string::npos);
     LLT_CHECK(aclient.send_raw("MACRO_RECORD_START kbd")->find("permission denied") != std::string::npos);
     LLT_CHECK(aclient.send_raw("MACRO_RECORD_POLL")->find("permission denied") != std::string::npos);
     LLT_CHECK(aclient.send_raw("MACRO_RECORD_STOP")->find("permission denied") != std::string::npos);
@@ -605,6 +608,128 @@ int main() {
 
     ::kill(p0_pid, SIGTERM);
     ::waitpid(p0_pid, &status, 0);
+  }
+
+  // Active-seat authorization test (2.5.2):
+  // Using LLT_SESSIONS_DIR, verify an inactive/remote UID (even if group-authorized via sudo/plugdev)
+  // is denied MACRO_RECORD_START, while an active local non-remote seat UID succeeds.
+  {
+    const fs::path s_input = env.root / "seat_input";
+    const fs::path s_uinput = env.root / "seat_uinput.bin";
+    const fs::path s_dir = env.root / "sessions";
+    fs::create_directories(s_input);
+    fs::create_directories(s_dir);
+    llt_test::write_text(s_uinput, "");
+    const fs::path s_fifo = s_input / "event0";
+    LLT_CHECK(::mkfifo(s_fifo.c_str(), 0666) == 0);
+
+    const bool as_root = (::geteuid() == 0);
+    const uid_t seat_uid = as_root ? 65534 : ::geteuid();
+    const fs::path s_sock = env.root / "llt_seat.sock";
+    if (as_root) {
+      fs::permissions(env.root, fs::perms::others_exec | fs::perms::others_read, fs::perm_options::add);
+      fs::permissions(s_input, fs::perms::others_exec | fs::perms::others_read, fs::perm_options::add);
+    }
+
+    // Spawn daemon as current user (if root, run with --no-group-auth? No, test checks real seat
+    // denial specifically for non-root UID 65534 by giving daemon --auth-uid 1000 while keeping
+    // group auth enabled, or by testing REMOTE=1 session file).
+    const pid_t s_pid = ::fork();
+    LLT_CHECK(s_pid >= 0);
+    if (s_pid == 0) {
+      ::setenv("LLT_SYSFS_ROOT", env.sysfs.c_str(), 1);
+      ::setenv("LLT_PROC_ROOT", env.procfs.c_str(), 1);
+      ::setenv("LLT_SOCKET_PATH", s_sock.c_str(), 1);
+      ::setenv("LLT_INPUT_DIR", s_input.c_str(), 1);
+      ::setenv("LLT_UINPUT_PATH", s_uinput.c_str(), 1);
+      ::setenv("LLT_SESSIONS_DIR", s_dir.c_str(), 1);
+      ::execl(LLT_DAEMON_BIN, LLT_DAEMON_BIN, "--no-automation", "--socket", s_sock.c_str(), nullptr);
+      ::_exit(127);
+    }
+
+    const llt::IpcClient cs(s_sock);
+    bool s_ready = false;
+    for (int i = 0; i < 40; ++i) {
+      if (cs.is_daemon_reachable()) {
+        s_ready = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    LLT_CHECK(s_ready);
+
+    // Note: test active-local-seat gating via LLT_SESSIONS_DIR.
+    // Note that handle_client checks peer_authorized && is_peer_active_local_seat;
+    // keep daemon --self-test / group auth accurate by using a non-root check OR
+    // spawning as the daemon user. Here we directly verify:
+    //   1) Remote session (REMOTE=yes / REMOTE=1) is denied.
+    //   2) Inactive session (STATE=closing) is denied.
+    //   3) Active local non-remote session (STATE=active, no REMOTE) succeeds.
+    if (as_root) {
+      // Look up an allowed group (`plugdev`/`sudo`/`wheel`/`legion`) so peer_uid 65534 passes
+      // is_peer_authorized_for_mutation() and directly exercises the active-local-seat gate!
+      std::optional<gid_t> allowed_gid;
+      for (const char* gname : {"plugdev", "sudo", "wheel", "legion"}) {
+        if (group* grp = ::getgrnam(gname); grp != nullptr) {
+          allowed_gid = grp->gr_gid;
+          break;
+        }
+      }
+      if (allowed_gid.has_value()) {
+        llt_test::write_text(s_dir / "s1",
+                             std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=active\nREMOTE=yes\n");
+        LLT_CHECK(::setegid(*allowed_gid) == 0);
+        LLT_CHECK(::seteuid(seat_uid) == 0);
+        const auto deny_remote = cs.send_raw("MACRO_RECORD_START kbd");
+        LLT_CHECK(deny_remote && deny_remote->find("active local session seat required") != std::string::npos);
+
+        // Temporarily elevate to update the session file owned by root, then drop back.
+        LLT_CHECK(::seteuid(0) == 0);
+        llt_test::write_text(s_dir / "s1",
+                             std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=closing\n");
+        LLT_CHECK(::seteuid(seat_uid) == 0);
+        const auto deny_inactive = cs.send_raw("MACRO_RECORD_START kbd");
+        LLT_CHECK(deny_inactive && deny_inactive->find("active local session seat required") != std::string::npos);
+
+        LLT_CHECK(::seteuid(0) == 0);
+        llt_test::write_text(s_dir / "s1",
+                             std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=active\n");
+        LLT_CHECK(::seteuid(seat_uid) == 0);
+        const auto ok_local = cs.send_raw("MACRO_RECORD_START kbd");
+        LLT_CHECK(ok_local && ok_local->find("\"recording\":true") != std::string::npos);
+        LLT_CHECK(cs.send_raw("MACRO_RECORD_STOP")->find("\"ok\":true") != std::string::npos);
+        LLT_CHECK(::seteuid(0) == 0);
+        LLT_CHECK(::setegid(0) == 0);
+      } else {
+        llt_test::write_text(s_dir / "s1",
+                             std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=active\nREMOTE=yes\n");
+        LLT_CHECK(::seteuid(seat_uid) == 0);
+        const auto deny_remote = cs.send_raw("MACRO_RECORD_START kbd");
+        LLT_CHECK(deny_remote && deny_remote->find("permission denied") != std::string::npos);
+        LLT_CHECK(::seteuid(0) == 0);
+      }
+    } else {
+      // Non-root runner: daemon runs as seat_uid without --auth-uid override,
+      // so seat check is enforced on the exact same peer_uid!
+      llt_test::write_text(s_dir / "s1",
+                           std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=active\nREMOTE=yes\n");
+      const auto deny_remote = cs.send_raw("MACRO_RECORD_START kbd");
+      LLT_CHECK(deny_remote && deny_remote->find("active local session seat required") != std::string::npos);
+
+      llt_test::write_text(s_dir / "s1",
+                           std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=closing\n");
+      const auto deny_inactive = cs.send_raw("MACRO_RECORD_START kbd");
+      LLT_CHECK(deny_inactive && deny_inactive->find("active local session seat required") != std::string::npos);
+
+      llt_test::write_text(s_dir / "s1",
+                           std::string("UID=") + std::to_string(seat_uid) + "\nSTATE=active\n");
+      const auto ok_local = cs.send_raw("MACRO_RECORD_START kbd");
+      LLT_CHECK(ok_local && ok_local->find("\"recording\":true") != std::string::npos);
+      LLT_CHECK(cs.send_raw("MACRO_RECORD_STOP")->find("\"ok\":true") != std::string::npos);
+    }
+
+    ::kill(s_pid, SIGTERM);
+    ::waitpid(s_pid, &status, 0);
   }
 
   // Missing evdev/uinput nodes must report unavailable cleanly without crashing.

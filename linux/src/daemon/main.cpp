@@ -99,6 +99,13 @@ bool is_self_virtual_evdev_fd(int fd, std::string_view name, bool simulated_env)
   return false;
 }
 
+std::string sessions_dir_path() {
+  if (const char* v = std::getenv("LLT_SESSIONS_DIR"); v != nullptr && *v != '\0') {
+    return std::string(v);
+  }
+  return "/run/systemd/sessions";
+}
+
 bool is_session_locked() {
   if (const char* env_lock = std::getenv("LLT_LOCK_STATE_FILE");
       env_lock != nullptr && *env_lock != '\0') {
@@ -111,7 +118,7 @@ bool is_session_locked() {
 
   // Real system check: inspect systemd-logind session state files under /run/systemd/sessions
   // (LockedHint=yes is avoided if unavailable; also check active session directories).
-  const std::string sessions_dir = "/run/systemd/sessions";
+  const std::string sessions_dir = sessions_dir_path();
   DIR* dir = ::opendir(sessions_dir.c_str());
   if (!dir) return false;
   bool locked = false;
@@ -134,6 +141,67 @@ bool is_session_locked() {
   }
   ::closedir(dir);
   return locked;
+}
+
+bool is_peer_active_local_seat(std::uint32_t peer_uid,
+                               const llt::IpcAuthPolicy& auth_policy,
+                               bool auth_uid_overridden) {
+  if (peer_uid == 0) {
+    return true;
+  }
+  if (auth_uid_overridden && peer_uid == auth_policy.daemon_uid) {
+    return true;
+  }
+
+  const bool explicit_sessions_dir = env_nonempty("LLT_SESSIONS_DIR");
+  const std::string sessions_dir = sessions_dir_path();
+  DIR* dir = ::opendir(sessions_dir.c_str());
+  if (!dir) {
+    // Fall back gracefully only when /run/systemd/sessions does not exist and LLT_SESSIONS_DIR is unset.
+    return !explicit_sessions_dir;
+  }
+
+  const std::string uid_line = "UID=" + std::to_string(peer_uid);
+  bool found_active_local = false;
+  while (dirent* ent = ::readdir(dir)) {
+    const std::string_view name(ent->d_name);
+    if (name.empty() || name[0] == '.' || name.ends_with(".ref")) continue;
+    std::ifstream ifs(sessions_dir + "/" + std::string(name));
+    if (!ifs.is_open()) continue;
+    std::string line;
+    bool uid_match = false;
+    bool active = false;
+    bool remote = false;
+    while (std::getline(ifs, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line == uid_line) uid_match = true;
+      if (line == "STATE=active" || line == "ACTIVE=1") active = true;
+      if (line == "REMOTE=1" || line == "REMOTE=yes") remote = true;
+    }
+    if (uid_match && active && !remote) {
+      found_active_local = true;
+      break;
+    }
+  }
+  ::closedir(dir);
+  return found_active_local;
+}
+
+bool requires_active_local_seat(llt::IpcCommandKind kind) noexcept {
+  switch (kind) {
+    case llt::IpcCommandKind::MacroRecordStart:
+    case llt::IpcCommandKind::MacroRecordPoll:
+    case llt::IpcCommandKind::MacroRecordStop:
+    case llt::IpcCommandKind::MacroPlay:
+    case llt::IpcCommandKind::MacroStop:
+    case llt::IpcCommandKind::SetSmartFn:
+    case llt::IpcCommandKind::ScriptEval:
+    case llt::IpcCommandKind::ScriptReset:
+    case llt::IpcCommandKind::ScriptVars:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool test_bit(const unsigned char* bits, int bit) noexcept {
@@ -1119,8 +1187,8 @@ void apply_automation_profile(const llt::SysfsBackend& sysfs,
 }
 
 void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::AutomationConfig& cfg,
-                   int& last_ac, const llt::IpcAuthPolicy& auth_policy, bool automation_allowed,
-                   DaemonState& state) {
+                   int& last_ac, const llt::IpcAuthPolicy& auth_policy, bool auth_uid_overridden,
+                   bool automation_allowed, DaemonState& state) {
   std::optional<llt::IpcPeerCred> peer_cred;
   struct ucred uc{};
   socklen_t ulen = sizeof(uc);
@@ -1155,6 +1223,13 @@ void handle_client(int client_fd, const llt::SysfsBackend& sysfs, llt::Automatio
     response = std::format("{{\"ok\":false,\"error\":\"{}\"}}", llt::json_escape(parsed.error()));
   } else if (llt::is_ipc_mutation(parsed->kind) && !peer_authorized) {
     response = R"({"ok":false,"error":"permission denied: peer not authorized for hardware writes"})";
+  } else if (requires_active_local_seat(parsed->kind) &&
+             (!peer_authorized || !is_peer_active_local_seat(peer_uid, auth_policy, auth_uid_overridden))) {
+    if (!peer_authorized) {
+      response = R"({"ok":false,"error":"permission denied: peer not authorized for hardware writes"})";
+    } else {
+      response = R"({"ok":false,"error":"permission denied: active local session seat required"})";
+    }
   } else if (parsed->kind == llt::IpcCommandKind::SetAutomation && !automation_allowed) {
     response = R"({"ok":false,"error":"daemon started with --no-automation"})";
   } else {
@@ -1305,6 +1380,7 @@ void print_usage() {
 int main(int argc, char* argv[]) {
   fs::path socket_path = llt::default_socket_path();
   bool automation_allowed = true;
+  bool auth_uid_overridden = false;
   llt::IpcAuthPolicy auth_policy{static_cast<std::uint32_t>(::geteuid()), true};
 
   for (int i = 1; i < argc; ++i) {
@@ -1337,6 +1413,7 @@ int main(int argc, char* argv[]) {
         return 2;
       }
       auth_policy.daemon_uid = uid_val;
+      auth_uid_overridden = true;
       continue;
     }
     if (arg == "--foreground") {
@@ -1426,7 +1503,8 @@ int main(int argc, char* argv[]) {
       if (pfds[0].revents & POLLIN) {
         const int client_fd = ::accept(listen_fd, nullptr, nullptr);
         if (client_fd >= 0) {
-          handle_client(client_fd, sysfs, cfg, last_ac, auth_policy, automation_allowed, state);
+          handle_client(client_fd, sysfs, cfg, last_ac, auth_policy, auth_uid_overridden,
+                        automation_allowed, state);
           ::close(client_fd);
         }
       }

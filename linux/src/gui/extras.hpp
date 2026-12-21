@@ -606,6 +606,12 @@ inline bool edit(QWidget *parent, const QString& path) {
   return true;
 }
 
+inline void applyShortcutPlaceholder(QKeySequenceEdit *key) {
+  if (auto *edit = key->findChild<QLineEdit*>()) {
+    edit->setPlaceholderText("按下快捷键");
+  }
+}
+
 inline void addRow(QVBoxLayout *v, QString id, bool live, std::function<void()> refresh = {}) {
   const QString path = "macros/" + id;
   ui::Card card(v, QSettings().value(path + "/title").toString());
@@ -613,6 +619,9 @@ inline void addRow(QVBoxLayout *v, QString id, bool live, std::function<void()> 
   card.title->setObjectName("macro-title-" + id);
   key->setMaximumSequenceLength(1);
   key->setClearButtonEnabled(true);
+  applyShortcutPlaceholder(key);
+  QObject::connect(key, &QKeySequenceEdit::editingFinished, key, [key] { applyShortcutPlaceholder(key); });
+  QObject::connect(key, &QKeySequenceEdit::keySequenceChanged, key, [key] { applyShortcutPlaceholder(key); });
   key->setEnabled(live);
   auto *modify = card.add(new QPushButton("编辑"));
   auto *play = card.add(new QPushButton("播放"));
@@ -869,6 +878,9 @@ inline void addMacros(QVBoxLayout *v) {
     auto *key = card.add(new QKeySequenceEdit);
     key->setMaximumSequenceLength(1);
     key->setClearButtonEnabled(true);
+    macro_ui::applyShortcutPlaceholder(key);
+    QObject::connect(key, &QKeySequenceEdit::editingFinished, key, [key] { macro_ui::applyShortcutPlaceholder(key); });
+    QObject::connect(key, &QKeySequenceEdit::keySequenceChanged, key, [key] { macro_ui::applyShortcutPlaceholder(key); });
     auto *save = card.add(new QPushButton("保存"));
     if (!live) {
       card.box->setEnabled(false);

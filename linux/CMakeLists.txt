@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(lenovo_legion_toolkit VERSION 2.5.1 LANGUAGES C CXX)
+project(lenovo_legion_toolkit VERSION 2.5.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

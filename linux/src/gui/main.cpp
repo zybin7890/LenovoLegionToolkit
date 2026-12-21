@@ -2291,15 +2291,15 @@ class Window final : public QWidget {
   void keyboard(QVBoxLayout* v) {
     v = addLampEditor(v, test);
     Card level(v, "亮度");
-    level.box->setMinimumHeight(62);
+    level.box->setMinimumHeight(60);
     level.row->insertWidget(0, label("☼"));
-    level.row->itemAt(0)->widget()->setStyleSheet("font-size:26px;");
-    auto* slider = level.add(new QSlider(Qt::Horizontal));
-    slider->setFixedSize(220, 32);
+    level.row->itemAt(0)->widget()->setStyleSheet("font-size:24px;");
+    auto* slider = level.add(new TickedSlider(Qt::Horizontal));
+    slider->setFixedSize(220, 36);
     slider->setTickPosition(QSlider::TicksBelow);
     slider->setTickInterval(1);
-    slider->setStyleSheet("QSlider::groove:horizontal{height:4px;background:palette(mid);border-radius:2px;}"
-                          "QSlider::sub-page:horizontal{height:4px;background:palette(highlight);border-radius:2px;}"
+    slider->setStyleSheet("QSlider::groove:horizontal{height:4px;background:palette(mid);border-radius:2px;margin-bottom:8px;}"
+                          "QSlider::sub-page:horizontal{height:4px;background:palette(highlight);border-radius:2px;margin-bottom:8px;}"
                           "QSlider::handle:horizontal{width:16px;height:16px;margin:-6px 0;background:palette(highlight);border:2px solid palette(button);border-radius:8px;}");
     auto* presets = new QMenu(slider);
     slider->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -2318,7 +2318,7 @@ class Window final : public QWidget {
         updateData([value](auto& c) { return c.set_kbd_preset(value); });
       });
     }
-    v->addSpacing(12);
+    v->addSpacing(8);
     auto* profiles = new QButtonGroup(this);
     auto* bar = new QHBoxLayout;
     bar->setSpacing(8);
@@ -2327,14 +2327,14 @@ class Window final : public QWidget {
       auto* b = new QPushButton(QString::number(i));
       b->setAccessibleName(QString("灯光配置 %1").arg(i));
       b->setCheckable(true);
-      b->setFixedHeight(36);
+      b->setFixedHeight(34);
       b->setStyleSheet("QPushButton {background:palette(button); font-size:15px;}"
                        "QPushButton:hover {border-color:palette(highlight);}"
                        "QPushButton:checked {background:palette(highlight);color:palette(highlighted-text);}");
       profiles->addButton(b, i);
       bar->addWidget(b, 1);
     }
-    v->addSpacing(18);
+    v->addSpacing(10);
 
     class KeyboardView final : public QWidget {
       struct Lamp { QRectF rect; int hue; int zone; };
@@ -2978,8 +2978,11 @@ class Window final : public QWidget {
     connect(langCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
       if (!test) settings.setValue("appearance/language", i);
     });
-    Card backdropCard(v, "窗口背景效果", "Wayland/X11 下控制主面板半透明效果。");
+    Card backdropCard(v, "窗口背景效果");
     backdropCard.icon(36);
+    backdropCard.note->setText("ⓘ Wayland/X11 下控制主面板半透明效果；合成器未启用模糊时仅调整不透明度。");
+    backdropCard.note->setStyleSheet("font-size:13px; color:#4cc2ff;");
+    backdropCard.note->setVisible(true);
     auto* backdropCombo = backdropCard.add(new QComboBox);
     backdropCombo->addItems({"无", "半透明"});
     backdropCombo->setMinimumWidth(150);
@@ -2989,8 +2992,11 @@ class Window final : public QWidget {
       setWindowOpacity(i == 1 ? 0.94 : 1.0);
     });
     if (backdropCombo->currentIndex() == 1 && !test) setWindowOpacity(0.94);
-    Card hwAccelCard(v, "硬件加速", "下次启动时生效；混合显卡黑屏时建议禁用。");
+    Card hwAccelCard(v, "硬件加速");
     hwAccelCard.icon(17);
+    hwAccelCard.note->setText("⚠ 更改此选项后需要重新启动应用程序；混合显卡出现黑屏或闪烁时建议禁用。");
+    hwAccelCard.note->setStyleSheet("font-size:13px; color:#f7b93e;");
+    hwAccelCard.note->setVisible(true);
     auto* hwAccelCombo = hwAccelCard.add(new QComboBox);
     hwAccelCombo->addItems({"自动", "启用", "禁用"});
     hwAccelCombo->setMinimumWidth(150);
@@ -3154,15 +3160,45 @@ class Window final : public QWidget {
       auto path = qEnvironmentVariable("LLT_SCREENSHOT");
       bool passed = ok && (path.isEmpty() || grab().save(path));
       if (!path.isEmpty()) {
-        const QStringList names{"home", "battery", "keyboard", "cooling", "rules", "macro", "updates", "settings"};
-        for (int i : {1, 2, 3, 4, 5, 7}) {
-          nav->button(i)->click();
-          // Let the scroll area settle after height-for-width widgets receive their new width.
+        const auto dir = QFileInfo(path).absolutePath();
+        const auto base = QFileInfo(path).completeBaseName();
+        auto settle = [] {
           QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
           QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
-          passed &= grab().save(QFileInfo(path).absolutePath() + "/" + QFileInfo(path).completeBaseName()
-                                + "-" + names[i] + ".png");
+        };
+        const QStringList names{"home", "battery", "keyboard", "cooling", "rules", "macro", "updates", "settings", "about"};
+        for (int i : {1, 2, 3, 4, 5, 6, 7, 8}) {
+          nav->button(i)->click();
+          settle();
+          passed &= grab().save(dir + "/" + base + "-" + names[i] + ".png");
         }
+        // Capture all remaining Settings sub-pages, restoring "外观" afterwards.
+        nav->button(7)->click();
+        settle();
+        const QList<QPair<QString, QString>> subPages{
+            {"应用行为", "settings-app"},
+            {"电源", "settings-power"},
+            {"显示", "settings-display"},
+            {"智能按键", "settings-smartkeys"},
+            {"软件控制", "settings-software"},
+            {"更新", "settings-updates"},
+            {"集成", "settings-integrations"},
+            {"外观", "settings"},
+        };
+        const auto settingsBtns = pages->currentWidget()->findChildren<QPushButton*>();
+        for (const auto& [label, suffix] : subPages) {
+          for (auto* b : settingsBtns) {
+            if (b->text() == label && b->isCheckable()) {
+              b->click();
+              settle();
+              if (!grab().save(dir + "/" + base + "-" + suffix + ".png")) passed = false;
+              break;
+            }
+          }
+        }
+        // Also alias settings-display as settings-gpu? No: GPU controls live on Dashboard.
+        nav->button(0)->click();
+        settle();
       }
       auto platform = QGuiApplication::platformName();
       std::cout << "legion-toolkit GUI self-test " << (passed ? "passed" : "failed") << " (Qt "

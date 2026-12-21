@@ -20,6 +20,7 @@
 #include <QStyleOptionSpinBox>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStyleOptionSlider>
 
 namespace ui {
 inline QString str(const std::string& s) { return QString::fromStdString(s); }
@@ -511,6 +512,36 @@ inline QString chevronAsset(bool dark, bool disabled = false) {
   }
   return QDir::fromNativeSeparators(path);
 }
+
+class TickedSlider final : public QSlider {
+ public:
+  explicit TickedSlider(Qt::Orientation o, QWidget* parent = nullptr) : QSlider(o, parent) {}
+ protected:
+  void paintEvent(QPaintEvent* ev) override {
+    QSlider::paintEvent(ev);
+    if (orientation() != Qt::Horizontal || tickPosition() == NoTicks) return;
+    const int minVal = minimum();
+    const int maxVal = maximum();
+    if (maxVal <= minVal) return;
+    QStyleOptionSlider opt;
+    initStyleOption(&opt);
+    const QRect groove = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderGroove, this);
+    const QRect handle = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
+    const int left = groove.left() + handle.width() / 2;
+    const int right = groove.right() - handle.width() / 2;
+    const int span = std::max(1, right - left);
+    const int yTop = groove.bottom() + 6;
+    const int steps = tickInterval() > 0 ? std::min(12, std::max(2, (maxVal - minVal) / tickInterval())) : 10;
+    const bool isDark = palette().color(QPalette::WindowText).lightness() > 128;
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(isDark ? "#808080" : "#8a8a8a"), 1.2, Qt::SolidLine, Qt::RoundCap));
+    for (int i = 0; i <= steps; ++i) {
+      const qreal x = left + (span * qreal(i)) / qreal(steps);
+      p.drawLine(QPointF(x, yTop), QPointF(x, yTop + 4.0));
+    }
+  }
+};
 
 inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool compact = false) {
   QPalette pal;

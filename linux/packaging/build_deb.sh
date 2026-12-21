@@ -84,7 +84,7 @@ INSTALLED_SIZE="$(cd "${STAGE_DIR}" && du -sk --exclude=DEBIAN . | awk '{print $
 
 cat > "${STAGE_DIR}/DEBIAN/control" <<EOF
 Package: lenovo-legion-toolkit
-Version: 2.5.1-1
+Version: 2.5.2-1
 Section: utils
 Priority: optional
 Architecture: amd64
