@@ -132,7 +132,8 @@ class Publisher final : public QObject {
         card(layout, "HWiNFO64", "共享 CPU、GPU、系统风扇转速和电池温度。"),
         toggle(card.add(new ui::Toggle("HWiNFO64"))),
         settings(config) {
-    card.icon(4);
+    card.icon(35);
+    card.callout("ⓘ 更改此选项后可能需要重新启动 HWiNFO64。");
     if (test || qEnvironmentVariableIsSet("LLT_SYSFS_ROOT") || qEnvironmentVariableIsSet("LLT_SOCKET_PATH") ||
         !valid()) {
       toggle->setEnabled(false);

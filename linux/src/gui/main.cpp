@@ -1374,6 +1374,8 @@ class Window final : public QWidget {
   QStackedWidget* pages = new QStackedWidget;
   QButtonGroup* nav = new QButtonGroup(this);
   QLabel* heading = label("", "title");
+  QPushButton* topLogBadge = nullptr;
+  QPushButton* topModelBadge = nullptr;
   QLabel* feedback = label("");
   QTimer clearMessage, poll;
   QSystemTrayIcon* tray = new QSystemTrayIcon(this);
@@ -1471,7 +1473,7 @@ class Window final : public QWidget {
     int index = pages->count();
     auto* button = new RailButton(index);
     button->setToolTip(name);
-    button->setFixedSize(78, 66);
+    button->setFixedSize(68, 64);
     button->setIconSize({24, 24});
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     button->setText(name);
@@ -2291,9 +2293,8 @@ class Window final : public QWidget {
   void keyboard(QVBoxLayout* v) {
     v = addLampEditor(v, test);
     Card level(v, "亮度");
+    level.icon(46);
     level.box->setMinimumHeight(60);
-    level.row->insertWidget(0, label("☼"));
-    level.row->itemAt(0)->widget()->setStyleSheet("font-size:24px;");
     auto* slider = level.add(new TickedSlider(Qt::Horizontal));
     slider->setFixedSize(220, 36);
     slider->setTickPosition(QSlider::TicksBelow);
@@ -2340,7 +2341,7 @@ class Window final : public QWidget {
       struct Lamp { QRectF rect; int hue; int zone; };
       QList<Lamp> lamps;
       QRectF area() const {
-        double w = qMin(width() * 0.76, height() * 1262.0 / 694);
+        double w = qMin(width() * 0.67, height() * 1262.0 / 694);
         return {(width()-w)/2, 0, w, w * 694 / 1262};
       }
      public:
@@ -2395,7 +2396,7 @@ class Window final : public QWidget {
           y+=43;
         }
       }
-      int heightForWidth(int w) const override { return std::max(210,qRound(w*0.76*694/1262)); }
+      int heightForWidth(int w) const override { return std::max(195, qRound(w * 0.67 * 694 / 1262)); }
       QSize sizeHint() const override { return {900,heightForWidth(900)}; }
       void paintEvent(QPaintEvent*) override {
         QPainter p(this);
@@ -2860,6 +2861,15 @@ class Window final : public QWidget {
     tabs->addStretch();
     categories->button(0)->setChecked(true);
     v = appearance;
+    Card langCard(v, "语言", "显示语言偏好（当前版本以简体中文界面为主）。");
+    langCard.icon(23);
+    auto* langCombo = langCard.add(new QComboBox);
+    langCombo->addItems({"跟随系统", "简体中文", "English"});
+    langCombo->setMinimumWidth(168);
+    langCombo->setCurrentIndex(settings.value("appearance/language", 1).toInt());
+    connect(langCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
+      if (!test) settings.setValue("appearance/language", i);
+    });
     Card mode(v,"主题","选择浅色、深色或跟随系统。");
     mode.icon(18);
     themeChoice = mode.add(new QComboBox);
@@ -2938,7 +2948,7 @@ class Window final : public QWidget {
     tint.icon(20);
     auto* paletteMode=tint.add(new QComboBox);
     paletteMode->addItems({"默认","系统","自定义"});
-    paletteMode->setMinimumWidth(130);
+    paletteMode->setMinimumWidth(168);
     paletteMode->setCurrentIndex(settings.value("accentMode",0).toInt());
     auto* picker=tint.add(new QPushButton("选择颜色"));
     auto updateColor=[this,picker,paletteMode] {
@@ -2969,37 +2979,24 @@ class Window final : public QWidget {
       sensors->setVisible(on);
       if (!test) settings.setValue("sensors", on);
     });
-    Card langCard(v, "语言", "显示语言偏好（当前版本以简体中文界面为主）。");
-    langCard.icon(23);
-    auto* langCombo = langCard.add(new QComboBox);
-    langCombo->addItems({"跟随系统", "简体中文", "English"});
-    langCombo->setMinimumWidth(150);
-    langCombo->setCurrentIndex(settings.value("appearance/language", 1).toInt());
-    connect(langCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
-      if (!test) settings.setValue("appearance/language", i);
-    });
-    Card backdropCard(v, "窗口背景效果");
+    Card backdropCard(v, "窗口背景效果", "Wayland/X11 下控制主面板半透明效果。");
     backdropCard.icon(36);
-    backdropCard.note->setText("ⓘ Wayland/X11 下控制主面板半透明效果；合成器未启用模糊时仅调整不透明度。");
-    backdropCard.note->setStyleSheet("font-size:13px; color:#4cc2ff;");
-    backdropCard.note->setVisible(true);
+    backdropCard.callout("ⓘ 合成器未启用模糊时仅调整不透明度。");
     auto* backdropCombo = backdropCard.add(new QComboBox);
     backdropCombo->addItems({"无", "半透明"});
-    backdropCombo->setMinimumWidth(150);
+    backdropCombo->setMinimumWidth(168);
     backdropCombo->setCurrentIndex(settings.value("appearance/backdrop", 0).toInt());
     connect(backdropCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
       if (!test) settings.setValue("appearance/backdrop", i);
       setWindowOpacity(i == 1 ? 0.94 : 1.0);
     });
     if (backdropCombo->currentIndex() == 1 && !test) setWindowOpacity(0.94);
-    Card hwAccelCard(v, "硬件加速");
+    Card hwAccelCard(v, "硬件加速", "控制界面是否启用硬件渲染加速。");
     hwAccelCard.icon(17);
-    hwAccelCard.note->setText("⚠ 更改此选项后需要重新启动应用程序；混合显卡出现黑屏或闪烁时建议禁用。");
-    hwAccelCard.note->setStyleSheet("font-size:13px; color:#f7b93e;");
-    hwAccelCard.note->setVisible(true);
+    hwAccelCard.callout("⚠ 更改此选项后需要重新启动应用程序；混合显卡出现黑屏或闪烁时建议禁用。", true);
     auto* hwAccelCombo = hwAccelCard.add(new QComboBox);
     hwAccelCombo->addItems({"自动", "启用", "禁用"});
-    hwAccelCombo->setMinimumWidth(150);
+    hwAccelCombo->setMinimumWidth(168);
     hwAccelCombo->setCurrentIndex(settings.value("appearance/hwAccel", 0).toInt());
     connect(hwAccelCombo, &QComboBox::currentIndexChanged, this, [this](int i) {
       if (!test) settings.setValue("appearance/hwAccel", i);
@@ -3030,7 +3027,9 @@ class Window final : public QWidget {
       }
       if (!test) settings.setValue("gameDetection/processes", items);
     });
-    auto* login = Card(v, "登录时启动", "使用 KDE 会话的自动启动目录").add(new Toggle("登录时启动"));
+    Card loginCard(v, "登录时启动", "使用 KDE 会话的自动启动目录");
+    loginCard.icon(26);
+    auto* login = loginCard.add(new Toggle("登录时启动"));
     auto path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) +
                 "/autostart/lenovo-legion-toolkit.desktop";
     login->setChecked(QFile::exists(path));
@@ -3061,8 +3060,8 @@ class Window final : public QWidget {
         apply(on);
       });
     };
-    setting("最小化到托盘","最小化时隐藏窗口，点击托盘图标还原。","minimizeTray",12,[](bool){});
-    setting("关闭时最小化","关闭窗口后继续在系统托盘运行。","tray",11,[](bool){},true);
+    setting("最小化到托盘","最小化时隐藏窗口，点击托盘图标还原。","minimizeTray",40,[](bool){});
+    setting("关闭时最小化","关闭窗口后继续在系统托盘运行。","tray",41,[](bool){},true);
     setting("锁定窗口大小","阻止调整窗口大小。","lockSize",13,[this](bool on) {
       if (on) setFixedSize(size());
       else {
@@ -3070,20 +3069,31 @@ class Window final : public QWidget {
         setMaximumSize(QWIDGETSIZE_MAX,QWIDGETSIZE_MAX);
       }
     });
-    setting("窗口置顶","请求窗口管理器将工具箱保持在其他窗口上方。","onTop",11,[this](bool on) {
+    setting("窗口置顶","请求窗口管理器将工具箱保持在其他窗口上方。","onTop",42,[this](bool on) {
       const bool visible = isVisible();
       setWindowFlag(Qt::WindowStaysOnTopHint,on);
       if (visible) show();
     });
-    setting("紧凑模式","缩小卡片间距和控件高度。","compact",16,[this](bool on) {
+    setting("紧凑模式","缩小卡片间距和控件高度。","compact",43,[this](bool on) {
       compact=on;
       if (isVisible()) applyTheme();
     });
     setting("记住窗口位置和大小","Wayland 下窗口位置由桌面环境决定。","remember",11,[this](bool on) {
       if (!test && !on) settings.remove("windowGeometry");
     });
-    Card notifyCard(v, "通知", "选择需要显示桌面通知的事件类型。");
+    Card notifyCard(v, "通知", "电源连接、性能模式和电池状态变化时显示桌面通知。");
     notifyCard.icon(21);
+    auto* notifyMaster = notifyCard.add(new Toggle("通知"));
+    notifyMaster->setChecked(settings.value("desktop/notifications", false).toBool());
+    connect(notifyMaster, &QCheckBox::clicked, notifyMaster, [this](bool on) {
+      if (!test) settings.setValue("desktop/notifications", on);
+    });
+    auto* notifyTest = notifyCard.add(new QPushButton("测试"));
+    connect(notifyTest, &QPushButton::clicked, this, [this, notifyCard] {
+      if (!tray->isVisible() || !QSystemTrayIcon::supportsMessages())
+        return notifyCard.hint("当前会话未启用系统托盘通知。");
+      tray->showMessage("Lenovo Legion Toolkit", "通知测试");
+    });
     auto* notifyBtn = notifyCard.add(new QPushButton("自定义"));
     connect(notifyBtn, &QPushButton::clicked, this, [this] {
       QDialog dlg(this);
@@ -3112,7 +3122,9 @@ class Window final : public QWidget {
     });
     render.emplace_back(addDesktopTools(v,settings,tray,test));
     addBackupSettings(v,settings,test);
-    auto* rate = Card(v, "状态刷新间隔").add(spin(1, 60, settings.value("seconds", 3).toInt()));
+    Card rateCard(v, "状态刷新间隔");
+    rateCard.icon(38);
+    auto* rate = rateCard.add(spin(1, 60, settings.value("seconds", 3).toInt()));
     rate->setSuffix(" s");
     poll.setInterval(rate->value() * 1000);
     connect(rate, &QSpinBox::valueChanged, this, [this](int n) {
@@ -3196,8 +3208,23 @@ class Window final : public QWidget {
             }
           }
         }
-        // Also alias settings-display as settings-gpu? No: GPU controls live on Dashboard.
+        // Capture LampArray 101-key editor view.
+        nav->button(2)->click();
+        settle();
+        if (auto* modeSel = pages->currentWidget()->findChild<QComboBox*>("lightingModeSelector")) {
+          modeSel->setCurrentIndex(1);
+          settle();
+          if (!grab().save(dir + "/" + base + "-keyboard-lamp.png")) passed = false;
+          modeSel->setCurrentIndex(0);
+          settle();
+        }
+        // Capture Light Mode Dashboard view.
         nav->button(0)->click();
+        const int prevTheme = themeChoice->currentIndex();
+        themeChoice->setCurrentIndex(1);
+        settle();
+        if (!grab().save(dir + "/" + base + "-light.png")) passed = false;
+        themeChoice->setCurrentIndex(prevTheme);
         settle();
       }
       auto platform = QGuiApplication::platformName();
@@ -3228,9 +3255,35 @@ class Window final : public QWidget {
     auto* body = column(panel, 6);
     body->setContentsMargins(26, 16, 10, 8);
     auto* top = new QHBoxLayout;
+    top->setSpacing(8);
     body->addLayout(top);
     top->addWidget(heading);
     top->addStretch();
+    topLogBadge = new QPushButton("日志");
+    topLogBadge->setObjectName("topLogBadge");
+    topLogBadge->setCursor(Qt::PointingHandCursor);
+    topLogBadge->setToolTip("查看事件日志");
+    topLogBadge->setStyleSheet(
+        "QPushButton#topLogBadge{background:#f7b93e;color:#1b1b1b;font-size:12px;font-weight:700;"
+        "border:0;border-radius:4px;min-height:22px;max-height:22px;padding:1px 10px;}"
+        "QPushButton#topLogBadge:hover{background:#ffcb61;}");
+    topLogBadge->setVisible(settings.value("desktop/log", false).toBool());
+    top->addWidget(topLogBadge);
+    llt_machine_info headerMachine{};
+    llt_read_machine(&headerMachine);
+    const QString modelText = headerMachine.model[0]
+                                  ? QString::fromUtf8(headerMachine.model)
+                                  : QString("Debian · %1").arg(QString::fromUtf8(headerMachine.kernel));
+    topModelBadge = new QPushButton(modelText);
+    topModelBadge->setObjectName("topModelBadge");
+    topModelBadge->setCursor(Qt::PointingHandCursor);
+    topModelBadge->setToolTip("查看设备与版本信息");
+    topModelBadge->setStyleSheet(
+        "QPushButton#topModelBadge{background:palette(button);font-size:12px;font-weight:600;"
+        "border:1px solid palette(mid);border-radius:4px;min-height:22px;max-height:22px;padding:1px 10px;}"
+        "QPushButton#topModelBadge:hover{border-color:palette(highlight);}");
+    top->addWidget(topModelBadge);
+    connect(topModelBadge, &QPushButton::clicked, this, [this] { nav->button(8)->click(); });
     heading->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
     heading->setMinimumWidth(175);
     new QShortcut(QKeySequence::Refresh, this, [this] { updateData(); });
@@ -3251,6 +3304,13 @@ class Window final : public QWidget {
     addUpdates(page("驱动与更新", rail));
     rail->addStretch();
     preferences(page("设置", rail));
+    if (auto* logToggle = findChild<QCheckBox*>("lltLogToggle")) {
+      topLogBadge->setVisible(logToggle->isChecked());
+      connect(logToggle, &QCheckBox::toggled, topLogBadge, &QWidget::setVisible);
+    }
+    if (auto* viewLog = findChild<QPushButton*>("lltViewLogButton")) {
+      connect(topLogBadge, &QPushButton::clicked, viewLog, &QPushButton::click);
+    }
     auto* about = page("关于", rail);
     Card(about, "Lenovo Legion Toolkit",
          QString("Linux %1   ·   Qt %2   ·   %3")

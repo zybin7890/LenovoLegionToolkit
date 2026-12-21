@@ -21,6 +21,9 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStyleOptionSlider>
+#include <QKeySequenceEdit>
+#include <QLineEdit>
+#include <QPointer>
 
 namespace ui {
 inline QString str(const std::string& s) { return QString::fromStdString(s); }
@@ -273,6 +276,59 @@ inline QIcon symbol(int index, QColor color) {
       p.drawPolyline(QPolygon() << QPoint(11, 8) << QPoint(15, 12) << QPoint(11, 16));
       p.drawLine(19, 6, 19, 18);
       break;
+    case 40:  // minimize to tray
+      p.drawRoundedRect(3, 4, 18, 14, 2, 2);
+      p.drawLine(8, 8, 12, 12);
+      p.drawLine(12, 12, 16, 8);
+      p.drawLine(12, 5, 12, 12);
+      p.drawLine(6, 20, 18, 20);
+      break;
+    case 41:  // minimize on close
+      p.drawRoundedRect(3, 4, 18, 16, 2, 2);
+      p.drawLine(9, 9, 15, 15);
+      p.drawLine(15, 9, 9, 15);
+      break;
+    case 42:  // pin to top
+      p.drawLine(12, 14, 12, 21);
+      p.drawPolyline(QPolygon() << QPoint(8, 4) << QPoint(16, 4) << QPoint(15, 10)
+                                << QPoint(18, 14) << QPoint(6, 14) << QPoint(9, 10) << QPoint(8, 4));
+      break;
+    case 43:  // compact mode
+      p.drawLine(4, 8, 4, 4); p.drawLine(4, 4, 8, 4);
+      p.drawLine(20, 8, 20, 4); p.drawLine(20, 4, 16, 4);
+      p.drawLine(4, 16, 4, 20); p.drawLine(4, 20, 8, 20);
+      p.drawLine(20, 16, 20, 20); p.drawLine(20, 20, 16, 20);
+      p.drawRoundedRect(8, 8, 8, 8, 1.5, 1.5);
+      break;
+    case 44:  // log document
+      p.drawRoundedRect(5, 3, 14, 18, 2, 2);
+      p.drawLine(8, 8, 16, 8);
+      p.drawLine(8, 12, 16, 12);
+      p.drawLine(8, 16, 13, 16);
+      break;
+    case 45:  // terminal >_
+      p.drawRoundedRect(3, 4, 18, 16, 2, 2);
+      p.drawPolyline(QPolygon() << QPoint(7, 9) << QPoint(11, 12) << QPoint(7, 15));
+      p.drawLine(13, 15, 17, 15);
+      break;
+    case 46:  // 8-ray sun
+      p.drawEllipse(8, 8, 8, 8);
+      for (int i = 0; i < 8; ++i) {
+        p.save();
+        p.translate(12, 12);
+        p.rotate(i * 45);
+        p.drawLine(0, -9.5, 0, -6.5);
+        p.restore();
+      }
+      break;
+    case 47:  // magnifying glass
+      p.drawEllipse(4, 4, 12, 12);
+      p.drawLine(14.5, 14.5, 20, 20);
+      break;
+    case 48:  // folder
+      p.drawPolyline(QPolygon() << QPoint(3, 7) << QPoint(9, 7) << QPoint(11, 9)
+                                << QPoint(21, 9) << QPoint(21, 19) << QPoint(3, 19) << QPoint(3, 7));
+      break;
     default:
       p.drawEllipse(3, 3, 18, 18);
       p.drawPoint(12, 8);
@@ -305,28 +361,31 @@ class RailButton final : public QToolButton {
     const QColor fg = palette().color(QPalette::WindowText);
     const bool isDark = fg.lightness() > 128;
     const QRectF pill = QRectF(rect()).adjusted(4, 2, -4, -2);
-    p.setPen(Qt::NoPen);
     if (active || hover) {
-      QColor bg = isDark ? QColor(255, 255, 255, active ? 22 : 14)
-                         : QColor(0, 0, 0, active ? 18 : 10);
+      QColor bg = active ? (isDark ? QColor("#353535") : QColor("#ffffff"))
+                         : (isDark ? QColor(255, 255, 255, 14) : QColor(0, 0, 0, 10));
       p.setBrush(bg);
+      p.setPen(active ? QPen(isDark ? QColor("#454545") : QColor("#dcdcdc"), 1) : Qt::NoPen);
       p.drawRoundedRect(pill, 6, 6);
     }
     if (active) {
+      p.setPen(Qt::NoPen);
       p.setBrush(accent);
-      const qreal barH = qMin<qreal>(22.0, pill.height() * 0.40);
+      const qreal barH = qMin<qreal>(24.0, pill.height() * 0.44);
       p.drawRoundedRect(QRectF(pill.left() + 1, pill.center().y() - barH / 2.0, 3.5, barH), 2, 2);
+      symbol(index, accent).paint(&p, QRect(width() / 2 - 13, height() / 2 - 13, 26, 26));
+      return;
     }
     const bool caption = height() >= 52;
     const int y = height() / 2 - (caption ? 20 : 12);
-    symbol(index, active ? accent : fg).paint(&p, QRect(width() / 2 - 12, y, 24, 24));
+    symbol(index, fg).paint(&p, QRect(width() / 2 - 12, y, 24, 24));
     if (caption) {
       auto f = p.font();
       f.setPointSize(9);
-      f.setWeight(active ? QFont::DemiBold : QFont::Normal);
+      f.setWeight(QFont::Normal);
       p.setFont(f);
-      p.setPen(active ? accent : fg);
-      p.drawText(QRect(2, y + 26, width() - 4, 17), Qt::AlignCenter, text());
+      p.setPen(fg);
+      p.drawText(QRect(1, y + 26, width() - 2, 17), Qt::AlignCenter, text());
     }
   }
 };
@@ -369,19 +428,21 @@ inline QVBoxLayout* column(QWidget* widget = nullptr, int gap = 5) {
 struct Card {
   QFrame* box = new QFrame;
   QHBoxLayout* row = new QHBoxLayout(box);
+  QVBoxLayout* textCol = nullptr;
   QLabel *title, *note;
+  QLabel* extra = nullptr;
   Card(QVBoxLayout* parent, const QString& text, const QString& hint = {}) {
     box->setObjectName("card");
     row->setContentsMargins(19, 15, 19, 15);
     row->setSpacing(9);
     box->setMinimumHeight(84);
-    auto* left = column(nullptr, 3);
-    left->addWidget(title = label(text, "cardTitle"));
+    textCol = column(nullptr, 3);
+    textCol->addWidget(title = label(text, "cardTitle"));
     title->setWordWrap(true);
-    left->addWidget(note = label(hint, "sub"));
+    textCol->addWidget(note = label(hint, "sub"));
     note->setWordWrap(true);
     note->setVisible(!hint.isEmpty());
-    row->addLayout(left, 1);
+    row->addLayout(textCol, 1);
     parent->addWidget(box);
   }
   void icon(int id) const {
@@ -391,6 +452,17 @@ struct Card {
   void hint(const QString& value) const {
     note->setText(value);
     note->setVisible(!value.isEmpty());
+  }
+  void callout(const QString& value, bool warn = false) {
+    if (!extra) {
+      extra = label(value, warn ? "calloutWarn" : "calloutInfo");
+      extra->setWordWrap(true);
+      textCol->addWidget(extra);
+    } else {
+      extra->setObjectName(warn ? "calloutWarn" : "calloutInfo");
+      extra->setText(value);
+    }
+    extra->setVisible(!value.isEmpty());
   }
   template <class T>
   T* add(T* widget) const {
@@ -513,6 +585,32 @@ inline QString chevronAsset(bool dark, bool disabled = false) {
   return QDir::fromNativeSeparators(path);
 }
 
+inline QString checkmarkAsset(const QColor& stroke) {
+  const QString path = QDir::tempPath() + QString("/llt-check-%1.png").arg(stroke.name().mid(1));
+  if (!QFile::exists(path)) {
+    QImage img(28, 28, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(stroke, 3.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    QPainterPath mark;
+    mark.moveTo(6.0, 14.5);
+    mark.lineTo(11.5, 20.0);
+    mark.lineTo(22.0, 8.5);
+    p.drawPath(mark);
+    p.end();
+    img.save(path, "PNG");
+  }
+  return QDir::fromNativeSeparators(path);
+}
+
+inline void applyShortcutPlaceholder(QKeySequenceEdit* key) {
+  if (!key) return;
+  if (auto* edit = key->findChild<QLineEdit*>()) {
+    edit->setPlaceholderText("按下快捷键");
+  }
+}
+
 class TickedSlider final : public QSlider {
  public:
   explicit TickedSlider(Qt::Orientation o, QWidget* parent = nullptr) : QSlider(o, parent) {}
@@ -569,15 +667,19 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
     QLabel#group {font-size:25px; font-weight:600; padding:18px 0 14px;}
     QLabel#sensorTitle,QLabel#cardTitle {font-size:16px; font-weight:600;}
     QLabel#sub {font-size:14px; color:%4;}
+    QLabel#calloutInfo {font-size:13px; color:%11;}
+    QLabel#calloutWarn {font-size:13px; color:%12;}
     QLabel#status {font-size:12px; color:%5;}
     QToolButton {border:0; border-radius:4px; background:transparent; font-size:12px;}
     QToolButton:hover {background:%2;}
     QToolButton:checked {background:%2; color:%5; border-left:4px solid %5; padding-right:4px;}
     QToolButton:focus,QPushButton:focus,QLineEdit:focus {border:1px solid %5;}
-    QFrame#card QComboBox, QFrame#card QPushButton, QFrame#card QSpinBox, QFrame#card QLineEdit {min-height:28px;}
-    QPushButton,QComboBox,QSpinBox,QLineEdit {min-height:26px; padding:4px 11px;
+    QFrame#card QComboBox, QFrame#card QPushButton, QFrame#card QSpinBox, QFrame#card QLineEdit, QFrame#card QTimeEdit {min-height:28px;}
+    QPushButton,QComboBox,QSpinBox,QLineEdit,QTimeEdit {min-height:26px; padding:4px 11px;
       background:%7; border:1px solid %3; border-radius:4px;}
-    QPushButton:hover,QComboBox:hover {border-color:%4;}
+    QTimeEdit::up-button, QTimeEdit::down-button {width:0; height:0; border:0; background:transparent;}
+    QTimeEdit::up-arrow, QTimeEdit::down-arrow {image:none; width:0; height:0;}
+    QPushButton:hover,QComboBox:hover,QTimeEdit:hover {border-color:%4;}
     QPushButton:pressed {background:%3;}
     QPushButton#primary:enabled {background:%5; color:%6; border-color:%5;}
     QComboBox QAbstractItemView {selection-background-color:%5; selection-color:%6;}
@@ -595,7 +697,7 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
     QProgressBar {background:%3; border-radius:3px; height:6px;}
     QProgressBar::chunk {background:%5; border-radius:3px;}
     QCheckBox::indicator {width:18px; height:18px; border-radius:4px; border:1px solid %4; background:transparent;}
-    QCheckBox::indicator:checked {background:%5; border-color:%5;}
+    QCheckBox::indicator:checked {background:%5; border-color:%5; image:url(%13);}
     QSlider::groove:horizontal {height:4px; background:%3; border-radius:2px;}
     QSlider::sub-page:horizontal {height:4px; background:%5; border-radius:2px;}
     QSlider::handle:horizontal {width:16px; height:16px; margin:-6px 0; background:%5; border:2px solid %2; border-radius:8px;}
@@ -612,7 +714,9 @@ inline void theme(bool dark, QColor accent = {}, bool wallpaper = false, bool co
                           .arg(panel.name(), card.name(), dark ? "#414141" : "#e2e2e2",
                                dark ? "#dedede" : "#616161", accent.name(), contrast.name(),
                                dark ? "#454545" : "#f8f8f8", dark ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.18)",
-                               chevronAsset(dark, false), chevronAsset(dark, true));
+                               chevronAsset(dark, false), chevronAsset(dark, true),
+                               dark ? "#4cc2ff" : "#005fb8", dark ? "#f7b93e" : "#9d5d00",
+                               checkmarkAsset(contrast));
   if (wallpaper) {
     css += "QWidget#page,QScrollArea#pageScroll,QWidget#pageViewport{background:transparent;}";
     css += dark ? "QFrame#card{background:rgba(56,56,56,214);}" :

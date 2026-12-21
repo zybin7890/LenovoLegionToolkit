@@ -523,6 +523,7 @@ class Editor : public QWidget {
     buttons->addWidget(none);
     side->addStretch();
     Card style(layout, "灯光效果");
+    style.icon(20);
     auto* effect = style.add(new QComboBox);
     effect->addItems({"静态", "呼吸", "波浪", "彩虹", "流星", "涟漪", "闪烁", "渐变", "彩虹波浪", "螺旋彩虹",
                       "自定义图案", "屏幕取色"});
@@ -711,6 +712,7 @@ class Editor : public QWidget {
 
 QVBoxLayout* addLampEditor(QVBoxLayout* v, bool test) {
   auto* selector = new QComboBox;
+  selector->setObjectName("lightingModeSelector");
   selector->addItems({"四区背光", "LampArray 逐键灯光"});
   v->addWidget(selector);
   auto* zones = new QWidget;

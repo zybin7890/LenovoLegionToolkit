@@ -70,9 +70,15 @@ inline std::function<void(const llt::SystemSnapshot&)> addPowerSettings(
   night.icon(27);
   auto* enabled = toggle(night, "power/night");
   Card restore(power, "启动时恢复性能模式", "启动工具箱时恢复上次使用的受支持模式。");
+  restore.icon(3);
   auto* remember = toggle(restore, "power/restore");
+  Card fnqCustom(power, "使用 Fn+Q 切换到自定义模式", "允许通过 Fn+Q 在性能模式循环中包含自定义模式。");
+  fnqCustom.icon(3);
+  toggle(fnqCustom, "power/fnqCustom");
   Card mapping(power, "电源模式映射", "性能模式变化时同步系统电源配置。");
+  mapping.icon(17);
   auto* sync = mapping.add(new QComboBox);
+  sync->setMinimumWidth(168);
   sync->addItems({"禁用", "系统电源配置"});
   sync->setCurrentIndex(settings.value("power/map").toBool() ? 1 : 0);
   if (!QFileInfo("/usr/bin/powerprofilesctl").isExecutable()) {
@@ -83,13 +89,16 @@ inline std::function<void(const llt::SystemSnapshot&)> addPowerSettings(
     settings.setValue("power/map", index == 1);
   });
   Card plans(power, "系统电源管理", "配置交流供电和使用电池时的电源策略。");
+  plans.icon(17);
   auto* open = plans.add(new QPushButton("打开设置"));
+  open->setMinimumWidth(112);
   open->setEnabled(QFileInfo("/usr/bin/kcmshell6").isExecutable() && !test);
   QObject::connect(open, &QPushButton::clicked, open, [plans] {
     if (!QProcess::startDetached("/usr/bin/kcmshell6", {"kcm_powerdevil"}))
       plans.hint("无法启动 KDE 电源管理");
   });
   Card timing(power, "隔夜充电时段", "需在主页启用并保持工具箱运行。起始时间进入养护模式，结束时恢复正常充电。");
+  timing.icon(27);
   auto editor = [&settings, timing](QString key, QTime fallback) {
     auto* t = timing.add(new QTimeEdit(settings.value(key, fallback).toTime()));
     t->setDisplayFormat("HH:mm");
@@ -100,6 +109,7 @@ inline std::function<void(const llt::SystemSnapshot&)> addPowerSettings(
   timing.add(label("至"));
   auto* finish = editor("power/end", QTime(6, 0));
   Card counter(power, "系统重启后重置电池计时");
+  counter.icon(1);
   auto* reset = toggle(counter, "power/resetCounter");
   const auto boot = QSysInfo::bootUniqueId();
   if (!test && !boot.isEmpty() && settings.value("power/boot").toByteArray() != boot) {

@@ -1,4 +1,5 @@
 #include "widgets.hpp"
+#include "llt/types.hpp"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -35,7 +36,9 @@ bool valid(QString key, QVariant v) {
                                  "sensors",
                                  "tray",
                                  "automation/enabled",
+                                 "automation/seeded",
                                  "power/night",
+                                 "power/fnqCustom",
                                  "power/restore",
                                  "power/map",
                                  "power/resetCounter",
@@ -43,11 +46,20 @@ bool valid(QString key, QVariant v) {
                                  "desktop/osd",
                                  "desktop/log",
                                  "display/sync",
-                                 "integrations/share"};
-  static const QMap<QString, int> bounds{{"themeMode", 2},      {"accentMode", 2},      {"dim", 100},
-                                         {"blur", 50},          {"stretch", 3},         {"seconds", 60},
-                                         {"keys/smartFn", 3},   {"desktop/corner", 3},  {"updates/period", 3},
-                                         {"updates/source", 1}, {"updates/channel", 2}, {"lighting/last", 6}};
+                                 "integrations/share",
+                                 "notifications/powerMode",
+                                 "notifications/battery",
+                                 "notifications/automation",
+                                 "notifications/macro",
+                                 "notifications/updates"};
+  static const QMap<QString, int> bounds{{"themeMode", 2},           {"accentMode", 2},
+                                         {"dim", 100},               {"blur", 50},
+                                         {"stretch", 3},             {"seconds", 60},
+                                         {"keys/smartFn", 3},        {"desktop/corner", 3},
+                                         {"updates/period", 3},      {"updates/source", 1},
+                                         {"updates/channel", 2},     {"lighting/last", 6},
+                                         {"appearance/language", 2}, {"appearance/backdrop", 1},
+                                         {"appearance/hwAccel", 2},  {"gameDetection/mode", 2}};
   if (flags.contains(key)) return QStringList{"true", "false", "0", "1"}.contains(v.toString());
   if (bounds.contains(key)) {
     bool ok = false;
@@ -62,12 +74,59 @@ bool valid(QString key, QVariant v) {
       if (s.toInt() < 1 || s.toInt() > 2000) return false;
     return true;
   }
+  if (key == "gameDetection/processes") {
+    const auto list = v.toStringList();
+    if (list.size() > 128) return false;
+    for (const auto& s : list)
+      if (s.isEmpty() || s.size() > 128 || s.contains('/')) return false;
+    return true;
+  }
   if (key == "lighting/lampArray") return validLampBackup(v.toByteArray());
   if (key.startsWith("lighting/profile")) {
     auto colors = v.toStringList();
     if (colors.size() != 4) return false;
     for (auto c : colors)
       if (!QColor(c).isValid()) return false;
+    return true;
+  }
+  if (key == "automation/rulesV2") {
+    if (v.metaType().id() != QMetaType::QVariantList) return false;
+    const auto list = v.toList();
+    if (list.size() > 128) return false;
+    for (const auto& row : list) {
+      const auto m = row.toMap();
+      llt::AutomationRule r;
+      r.id = m.value("id").toString().toStdString();
+      r.name = m.value("name").toString().toStdString();
+      r.enabled = m.value("enabled", true).toBool();
+      bool ok = false;
+      const int trig = m.value("trigger").toInt(&ok);
+      if (!ok || trig < 0 || trig > int(llt::AutomationTriggerKind::UserInactivity)) return false;
+      r.trigger = llt::AutomationTriggerKind(trig);
+      r.battery_pct = m.value("battery_pct", 20).toInt();
+      r.time_start = m.value("time_start").toString().toStdString();
+      r.time_end = m.value("time_end").toString().toStdString();
+      r.periodic_minutes = m.value("periodic_minutes", 30).toInt();
+      r.inactivity_minutes = m.value("inactivity_minutes", 10).toInt();
+      r.target_name = m.value("target_name").toString().toStdString();
+      r.trigger_mode = llt::PowerMode(m.value("trigger_mode", int(llt::PowerMode::Balanced)).toInt());
+      const auto steps = m.value("steps").toList();
+      if (steps.isEmpty() || steps.size() > 64) return false;
+      for (const auto& stVar : steps) {
+        const auto sm = stVar.toMap();
+        bool sk = false;
+        const int kind = sm.value("kind").toInt(&sk);
+        if (!sk || kind < 0 || kind > int(llt::AutomationActionKind::Delay)) return false;
+        llt::AutomationStep st;
+        st.kind = llt::AutomationActionKind(kind);
+        st.value = sm.value("value").toString().toStdString();
+        st.args = sm.value("args").toString().toStdString();
+        st.wait_for_exit = sm.value("wait", false).toBool();
+        st.silent = sm.value("silent", true).toBool();
+        r.steps.push_back(std::move(st));
+      }
+      if (!llt::validate_automation_rule(r).has_value()) return false;
+    }
     return true;
   }
   if (key == "automation/rules") {
@@ -89,7 +148,9 @@ bool valid(QString key, QVariant v) {
     if (field == "steps") return validMacroBackup(v.toList());
     if (field == "repeat") return v.toInt() >= 1 && v.toInt() <= 100;
     if (field == "source") return v.toInt() >= 0 && v.toInt() <= 2;
-    return field == "title" || field == "ignore";
+    if (field == "ignore" || field == "interrupt")
+      return QStringList{"true", "false", "0", "1"}.contains(v.toString());
+    return field == "title";
   }
   return false;
 }
@@ -167,17 +228,20 @@ QString summary(const Values& old, const Values& incoming) {
   }
   for (auto k : old.keys())
     if (!incoming.contains(k)) ++removed;
+  const auto ruleCount = std::max(incoming.value("automation/rulesV2").toList().size(),
+                                  incoming.value("automation/rules").toList().size());
   return QString("新增 %1 项　修改 %2 项　移除 %3 项\n自动化规则 %4 条　宏 %5 组")
       .arg(added)
       .arg(changed)
       .arg(removed)
-      .arg(incoming.value("automation/rules").toList().size())
+      .arg(ruleCount)
       .arg(macros);
 }
 }  // namespace
 
 void addBackupSettings(QVBoxLayout* layout, QSettings& settings, bool test) {
   ui::Card card(layout, "配置备份", "包括偏好、灯光、宏和自动化规则。仅导入可信备份。");
+  card.icon(6);
   auto* load = card.add(new QPushButton("导入"));
   auto* save = card.add(new QPushButton("导出"));
   load->setEnabled(!test);
@@ -242,9 +306,27 @@ bool backupSelfTest() {
       {"themeMode", 2},
       {"keys/smartFn", 3},
       {"updates/channel", 2},
+      {"appearance/language", 1},
+      {"appearance/backdrop", 1},
+      {"appearance/hwAccel", 2},
+      {"gameDetection/mode", 2},
+      {"gameDetection/processes", QStringList{"wine-game", "cs2"}},
+      {"notifications/powerMode", true},
+      {"power/fnqCustom", true},
+      {"automation/seeded", true},
       {"excludedHz", QStringList{"60", "120"}},
       {"power/start", QTime(22, 15)},
+      {"macros/pad0/interrupt", true},
       {"macros/pad0/steps", QVariantList{QVariantMap{{"key", 30}, {"down", true}}, QVariantMap{{"key", 30}, {"down", false}, {"delay", 15}}}},
+      {"automation/rulesV2",
+       QVariantList{QVariantMap{{"id", "seed-ac"},
+                                {"name", "当接通交流电源时"},
+                                {"enabled", true},
+                                {"trigger", int(llt::AutomationTriggerKind::AcConnected)},
+                                {"steps", QVariantList{QVariantMap{{"kind", int(llt::AutomationActionKind::PowerMode)},
+                                                                   {"value", "balanced"},
+                                                                   {"wait", false},
+                                                                   {"silent", true}}}}}}},
       {"automation/rules",
        QVariantList{QVariantMap{{"name", "测试"}, {"trigger", 1}, {"steps", QStringList{"mode quiet"}}}}}};
   auto packed = pack(sample);
@@ -252,11 +334,24 @@ bool backupSelfTest() {
   if (!restored || restored->value("themeMode").toInt() != 2 ||
       restored->value("keys/smartFn").toInt() != 3 ||
       restored->value("updates/channel").toInt() != 2 ||
+      restored->value("appearance/language").toInt() != 1 ||
+      restored->value("gameDetection/processes").toStringList() != QStringList{"wine-game", "cs2"} ||
+      restored->value("power/fnqCustom").toBool() != true ||
+      restored->value("automation/seeded").toBool() != true ||
+      restored->value("macros/pad0/interrupt").toBool() != true ||
       restored->value("power/start").toTime() != QTime(22, 15) ||
       restored->value("macros/pad0/steps") != sample["macros/pad0/steps"] ||
+      restored->value("automation/rulesV2").toList().size() != 1 ||
       restored->value("automation/rules") != sample["automation/rules"] || !parse(ini(sample), true) ||
       parse(packed + "!", false) || parse("[global]\ndpi=800\n", true) ||
-      parse("[General]\nthemeMode=999\n", true))
+      parse("[General]\nthemeMode=999\n", true) ||
+      parse(pack({{"gameDetection/processes", QStringList{"/usr/bin/bad"}}}), false) ||
+      parse(pack({{"automation/rulesV2",
+                   QVariantList{QVariantMap{{"id", "bad"},
+                                            {"name", "bad"},
+                                            {"trigger", 999},
+                                            {"steps", QVariantList{QVariantMap{{"kind", 0}}}}}}}}),
+            false))
     return false;
   auto path = dir.filePath("live.conf");
   if (!writeFile(path, "before")) return false;

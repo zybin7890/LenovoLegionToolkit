@@ -77,9 +77,11 @@ void command(Card c, QString program, QStringList args, std::function<void(QByte
 void shortcuts(QVBoxLayout* keys, QSettings& settings, bool isolated, Callback cycle, Callback show,
                Callback home) {
   Card exclude(keys, "排除刷新率", "输入 Fn+R 循环时跳过的刷新率，多个数值以逗号分隔。");
+  exclude.icon(11);
   auto* edit = exclude.add(new QLineEdit(settings.value("excludedHz").toStringList().join(", ")));
   edit->setPlaceholderText("60, 120");
-  edit->setMaximumWidth(185);
+  edit->setMinimumWidth(210);
+  edit->setMaximumWidth(210);
   QObject::connect(edit, &QLineEdit::editingFinished, edit, [=, &settings] {
     QStringList list;
     for (const auto& s : edit->text().split(QRegularExpression("[，,\\s]+"), Qt::SkipEmptyParts)) {
@@ -101,6 +103,9 @@ void shortcuts(QVBoxLayout* keys, QSettings& settings, bool isolated, Callback c
     auto* key = row.add(new QKeySequenceEdit);
     key->setMaximumSequenceLength(1);
     key->setClearButtonEnabled(true);
+    applyShortcutPlaceholder(key);
+    QObject::connect(key, &QKeySequenceEdit::editingFinished, key, [key] { applyShortcutPlaceholder(key); });
+    QObject::connect(key, &QKeySequenceEdit::keySequenceChanged, key, [key] { applyShortcutPlaceholder(key); });
     auto* a = new QAction(name, dialog);
     a->setObjectName("llt-smart-" + id);
     QObject::connect(a, &QAction::triggered, a, fn);
@@ -141,9 +146,16 @@ void shortcuts(QVBoxLayout* keys, QSettings& settings, bool isolated, Callback c
     dialog->raise();
   });
   Card discover(keys, "按键发现", "点击右侧输入框，按下组合键查看桌面收到的按键。");
+  discover.icon(47);
   auto* capture = discover.add(new QKeySequenceEdit);
   capture->setMaximumSequenceLength(1);
+  capture->setMinimumWidth(210);
+  capture->setMaximumWidth(210);
+  applyShortcutPlaceholder(capture);
+  QObject::connect(capture, &QKeySequenceEdit::editingFinished, capture,
+                   [capture] { applyShortcutPlaceholder(capture); });
   QObject::connect(capture, &QKeySequenceEdit::keySequenceChanged, capture, [=](QKeySequence seq) {
+    applyShortcutPlaceholder(capture);
     discover.hint(seq.isEmpty() ? "未收到按键" : seq.toString(QKeySequence::PortableText));
   });
 }
@@ -164,15 +176,17 @@ void updateSettings(QVBoxLayout* v, QSettings& settings, bool test) {
   Card check(v, "检查更新", "当前版本 " LLT_VERSION);
   check.icon(6);
   auto* run = check.add(new QPushButton("检查"));
-  run->setMinimumWidth(96);
-  Card method(v, "更新方式", "APT 使用本机软件包索引，GitHub 仅匹配 amd64 DEB。");
-  auto* source = choice(method, settings, "updates/source", {"APT", "GitHub"});
+  run->setMinimumWidth(168);
   Card channel(v, "更新通道", "选择稳定版、测试版或开发版发布渠道。");
   channel.icon(4);
   auto* stable = choice(channel, settings, "updates/channel", {"稳定版", "测试版", "开发版"});
   channel.box->setVisible(true);
-  auto* period = choice(Card(v, "检查频率", "自动检查只在工具箱运行时执行。"), settings, "updates/period",
-                        {"从不", "每次启动", "每天", "每周"});
+  Card method(v, "更新方式", "APT 使用本机软件包索引，GitHub 仅匹配 amd64 DEB。");
+  method.icon(4);
+  auto* source = choice(method, settings, "updates/source", {"APT", "GitHub"});
+  Card freq(v, "检查频率", "自动检查只在工具箱运行时执行。");
+  freq.icon(38);
+  auto* period = choice(freq, settings, "updates/period", {"从不", "每次启动", "每天", "每周"});
   auto inspect = [=, &settings] {
     if (test) return;
     check.hint("正在检查…");
@@ -213,6 +227,7 @@ void softwareControls(QVBoxLayout* v, bool isolated) {
   Card status(v, "联想软件",
               "Vantage、Legion Zone、Legion Space 和 Lenovo Utility 使用 Windows 服务，Debian 无需停用。");
   status.icon(34);
+  status.callout("ⓘ 变更系统电源相关服务后，建议重新启动系统或确认无策略冲突。");
   for (auto unit : QStringList{"power-profiles-daemon", "tlp", "tuned", "legiond"}) {
     Card service(v, unit);
     service.icon(15);
@@ -264,7 +279,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   bool isolated =
       test || qEnvironmentVariableIsSet("LLT_SYSFS_ROOT") || qEnvironmentVariableIsSet("LLT_SOCKET_PATH");
   Card brightness(display, "同步屏幕亮度", "切换电源时恢复切换前的亮度。需保持工具箱运行。");
-  brightness.icon(11);
+  brightness.icon(46);
   auto* sync = option(brightness, settings, "display/sync");
   const auto panel = QDir("/sys/class/backlight").entryList(QDir::Dirs | QDir::NoDotAndDotDot).value(0);
   if (isolated || panel.isEmpty() || !QFileInfo("/usr/bin/brightnessctl").isExecutable()) {
@@ -272,6 +287,8 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
     brightness.hint("需要内屏背光接口和 brightnessctl。");
   }
   Card boot(display, "启动徽标", "查看固件提供的启动图像。修改徽标需要受支持的固件接口。");
+  boot.icon(19);
+  boot.callout("ⓘ 此功能会修改 EFI 分区，请谨慎使用。", true);
   auto* preview = boot.add(new QPushButton("查看"));
   QString image = "/sys/firmware/acpi/bgrt/image";
   preview->setEnabled(QFileInfo(image).isReadable());
@@ -286,6 +303,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   addLogoEditor(boot,isolated);
   addSmartFn(keys,settings,test);
   Card fn(keys, "Fn 锁定", "切换功能键的默认行为。");
+  fn.icon(2);
   auto* lock = fn.add(new Toggle("Fn 锁定"));
   QObject::connect(lock, &QCheckBox::clicked, lock, [=](bool on) {
     lock->setEnabled(false);
@@ -302,6 +320,7 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
   updateSettings(updates, settings, test);
   auto hwinfo=addHwinfo(integrations,settings,test);
   Card sensors(integrations, "共享传感器数据", "仅供当前用户读取。");
+  sensors.icon(32);
   const auto runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
   const auto path = runtime + "/legion-toolkit-sensors.json";
   auto* share = option(sensors, settings, "integrations/share");
@@ -313,14 +332,14 @@ Refresh addPlatformSettings(QVBoxLayout* display, QVBoxLayout* keys, QVBoxLayout
     }
   });
   Card cli(integrations, "命令行接口", "通过本地命令行获取状态，设备写入仍受系统服务权限控制。");
-  cli.icon(35);
+  cli.icon(45);
   const auto tool = QStandardPaths::findExecutable("llt");
   button(cli, "复制命令", [=] {
     QApplication::clipboard()->setText("llt status --json");
     cli.hint("已复制 llt status --json");
   });
   Card cliPath(integrations, "命令行搜索路径", tool.isEmpty() ? "未在 PATH 中找到 llt（默认位于 /usr/bin/llt）" : tool);
-  cliPath.icon(12);
+  cliPath.icon(48);
   button(cliPath, "复制路径", [=] {
     const auto p = tool.isEmpty() ? QString("/usr/bin/llt") : tool;
     QApplication::clipboard()->setText(p);

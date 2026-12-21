@@ -485,16 +485,8 @@ std::function<void(const Snapshot&)> addDesktopTools(QVBoxLayout* layout, QSetti
                                                      QSystemTrayIcon* tray, bool test) {
   const bool isolated =
       test || qEnvironmentVariableIsSet("LLT_SYSFS_ROOT") || qEnvironmentVariableIsSet("LLT_SOCKET_PATH");
-  Card alerts(layout, "通知", "电源连接、性能模式和电池状态变化时显示桌面通知。");
-  auto* notify = alerts.add(new Toggle("通知"));
-  notify->setChecked(settings.value("desktop/notifications", false).toBool());
-  auto* preview = alerts.add(new QPushButton("测试"));
-  QObject::connect(preview, &QPushButton::clicked, preview, [=] {
-    if (!QSystemTrayIcon::supportsMessages() || !QSystemTrayIcon::isSystemTrayAvailable())
-      return alerts.hint("当前会话没有可用的通知服务。");
-    tray->showMessage("Lenovo Legion Toolkit", "通知测试");
-  });
   Card overlay(layout, "屏幕显示", "在屏幕上叠加温度、风扇和电池读数，鼠标可以穿透。");
+  overlay.icon(11);
   auto* osd = overlay.add(new Toggle("屏幕显示"));
   auto* corner = overlay.add(new QComboBox);
   corner->addItems({"左上角", "右上角", "左下角", "右下角"});
@@ -509,11 +501,14 @@ std::function<void(const Snapshot&)> addDesktopTools(QVBoxLayout* layout, QSetti
   panel->setAttribute(Qt::WA_ShowWithoutActivating);
   osd->setChecked(settings.value("desktop/osd").toBool());
   Card log(layout, "启用日志", "仅记录模式和电源状态变化。");
+  log.icon(44);
   auto* trace = log.add(new Toggle("启用日志"));
+  trace->setObjectName("lltLogToggle");
   trace->setChecked(settings.value("desktop/log").toBool());
   QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
   auto filename = dir + "/events.log";
   auto* showLog = log.add(new QPushButton("查看日志"));
+  showLog->setObjectName("lltViewLogButton");
   QObject::connect(showLog, &QPushButton::clicked, showLog, [=] {
     QFile f(filename);
     if (!f.open(QIODevice::ReadOnly)) return log.hint("暂无日志。");
@@ -528,23 +523,25 @@ std::function<void(const Snapshot&)> addDesktopTools(QVBoxLayout* layout, QSetti
     dlg.exec();
   });
   for (auto [widget, key] :
-       std::initializer_list<std::pair<Toggle*, QString>>{{notify, "notifications"}, {osd, "osd"}, {trace, "log"}})
+       std::initializer_list<std::pair<Toggle*, QString>>{{osd, "osd"}, {trace, "log"}})
     QObject::connect(widget, &QCheckBox::clicked, widget,
                      [&settings, key](bool on) { settings.setValue("desktop/" + key, on); });
   QObject::connect(osd, &QCheckBox::clicked, osd, [panel](bool on) {
     if (!on) panel->hide();
   });
   Card console(layout, "脚本控制台", "有状态多行会话，支持 LLT 对象表达式、CLI 和 Shell 命令，Ctrl+Enter 执行。");
+  console.icon(45);
   auto* open = console.add(new QPushButton("打开"));
   QObject::connect(open, &QPushButton::clicked, open, [=] {
     Console dlg(open, isolated);
     dlg.exec();
   });
   Card reset(layout, "重置设置", "先备份设置文件，再还原本地偏好。");
+  reset.icon(4);
   auto* clear = reset.add(new QPushButton("重置"));
   clear->setEnabled(!test);
   QObject::connect(clear, &QPushButton::clicked, clear, [=, &settings] { resetSettings(reset, settings); });
-  return [=, previous = QString{}](const Snapshot& s) mutable {
+  return [=, &settings, previousMode = QString{}, previousPower = QString{}, previousState = QString{}](const Snapshot& s) mutable {
     if (test) return;
     if (osd->isChecked()) {
       auto lines = readings(s);
@@ -556,12 +553,23 @@ std::function<void(const Snapshot&)> addDesktopTools(QVBoxLayout* layout, QSetti
                   i >= 2 ? area.bottom() - panel->height() : area.y());
       panel->show();
     }
-    QString state =
-        str(std::string(llt::to_string(s.power_mode))) + "  ·  " +
-        (s.battery.ac_online ? s.battery.ac_online.value() ? "已接通电源" : "使用电池" : str(s.battery.status));
-    if (previous == state) return;
-    if (!previous.isEmpty() && notify->isChecked()) tray->showMessage("Lenovo Legion Toolkit", state);
-    previous = state;
+    const QString modeText = str(std::string(llt::to_string(s.power_mode)));
+    const QString powerText =
+        s.battery.ac_online ? (s.battery.ac_online.value() ? "已接通电源" : "使用电池") : str(s.battery.status);
+    const QString state = modeText + "  ·  " + powerText;
+    if (previousState == state) return;
+    const bool modeChanged = !previousMode.isEmpty() && previousMode != modeText;
+    const bool powerChanged = !previousPower.isEmpty() && previousPower != powerText;
+    const bool notifyAll = settings.value("desktop/notifications", false).toBool();
+    const bool notifyMode = settings.value("notifications/powerMode", true).toBool();
+    const bool notifyBattery = settings.value("notifications/battery", true).toBool();
+    if (!previousState.isEmpty() && notifyAll &&
+        ((modeChanged && notifyMode) || (powerChanged && notifyBattery))) {
+      tray->showMessage("Lenovo Legion Toolkit", state);
+    }
+    previousMode = modeText;
+    previousPower = powerText;
+    previousState = state;
     if (trace->isChecked() && QDir().mkpath(dir)) {
       QFile file(filename);
       if (file.open(QIODevice::WriteOnly | (file.size() > 1048576 ? QIODevice::Truncate : QIODevice::Append)))
